@@ -4,8 +4,9 @@
  * implementuje všechny endpointy helpdesku 1:1 s backendem v server.js.
  */
 (function initStaticDemoApi(global) {
-  const DB_STORAGE_KEY = 'spsd_helpdesk_static_db_v1';
-  const SESSIONS_STORAGE_KEY = 'spsd_helpdesk_static_sessions_v1';
+  const DB_STORAGE_KEY = 'spsd_helpdesk_static_db_v2';
+  const SESSIONS_STORAGE_KEY = 'spsd_helpdesk_static_sessions_v2';
+  const TEACHER_OTP_STORAGE_KEY = 'spsd_helpdesk_static_otps_v1';
   const REPLY_DELIMITER = '--- Odpovězte nad tento řádek ---';
   const AVATAR_COLORS = ['#1d63dc', '#0d9488', '#7c3aed', '#d97706', '#e11d48', '#0284c7', '#475569'];
   const VALID_STATUSES = ['Nový', 'V řešení', 'Čeká na učitele', 'Vyřešeno'];
@@ -58,6 +59,7 @@
       nextCategoryId: 7,
       nextEmployeeId: 6,
       nextAdminId: 2,
+      nextTeacherId: 3,
       settings: {
         schoolName: 'SPŠ dopravní Motol',
         helpdeskTitle: 'SPŠD Helpdesk',
@@ -70,6 +72,22 @@
           name: 'Hlavní administrátor',
           email: 'admin@sps-dopravni.cz',
           password: 'admin123',
+          createdAt: nowIso,
+        },
+      ],
+      teachers: [
+        {
+          id: 1,
+          name: 'Učitel SPŠD (Bartu49220)',
+          email: 'bartu49220@mot.sps-dopravni.cz',
+          active: true,
+          createdAt: nowIso,
+        },
+        {
+          id: 2,
+          name: 'Michal (Outlook)',
+          email: 'michalbtk@outlook.com',
+          active: true,
           createdAt: nowIso,
         },
       ],
@@ -225,6 +243,20 @@
     } catch (_) {}
   }
 
+  function loadOtps() {
+    try {
+      return JSON.parse(global.localStorage.getItem(TEACHER_OTP_STORAGE_KEY) || '{}') || {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveOtps(otps) {
+    try {
+      global.localStorage.setItem(TEACHER_OTP_STORAGE_KEY, JSON.stringify(otps));
+    } catch (_) {}
+  }
+
   function sanitizeAdmin(admin) {
     if (!admin) return null;
     return {
@@ -236,15 +268,40 @@
     };
   }
 
+  function sanitizeTeacher(teacher) {
+    if (!teacher) return null;
+    return {
+      id: teacher.id,
+      name: teacher.name,
+      email: teacher.email,
+      active: teacher.active !== false,
+      createdAt: teacher.createdAt,
+    };
+  }
+
   function getAuthAdmin(db, headers = {}) {
     const auth = headers.Authorization || headers.authorization || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
     if (!token) return null;
     const sessions = loadSessions();
     const sess = sessions[token];
-    if (!sess) return null;
+    if (!sess || !sess.adminId) return null;
     const admin = (db.admins || []).find((a) => a.id === sess.adminId);
     return admin ? sanitizeAdmin(admin) : null;
+  }
+
+  function getAuthTeacher(db, headers = {}) {
+    const tHeader = headers['X-Teacher-Token'] || headers['x-teacher-token'] || '';
+    const auth = headers.Authorization || headers.authorization || '';
+    const token = tHeader || (auth.startsWith('Bearer ') ? auth.slice(7).trim() : '');
+    if (!token) return null;
+    const sessions = loadSessions();
+    const sess = sessions[token];
+    if (!sess || !sess.teacherId) return null;
+    const teacher = (db.teachers || []).find(
+      (t) => t.id === sess.teacherId && t.active !== false
+    );
+    return teacher ? sanitizeTeacher(teacher) : null;
   }
 
   function requireAdmin(db, headers) {
@@ -255,6 +312,24 @@
       throw err;
     }
     return admin;
+  }
+
+  function requireTeacherOrAdmin(db, headers) {
+    const admin = getAuthAdmin(db, headers);
+    const teacher = getAuthTeacher(db, headers);
+    if (!admin && !teacher) {
+      const err = new Error('Pro přístup do Helpdesku se musíte přihlásit jako povolený učitel nebo administrátor.');
+      err.status = 401;
+      throw err;
+    }
+    return { admin, teacher };
+  }
+
+  function isAllowedTeacherEmail(db, email) {
+    const clean = String(email || '').trim().toLowerCase();
+    return (db.teachers || []).find(
+      (t) => t.active !== false && String(t.email || '').trim().toLowerCase() === clean
+    );
   }
 
   function getMailMode(db) {
@@ -481,36 +556,157 @@
     }
 
     if (method === 'GET' && cleanPath === '/api/auth/me') {
-      return { admin: getAuthAdmin(db, headers) };
+      return {
+        admin: getAuthAdmin(db, headers),
+        teacher: getAuthTeacher(db, headers),
+      };
+    }
+
+    if (method === 'POST' && cleanPath === '/api/auth/teacher/request-code') {
+      const cleanEmail = String(body.email || '').trim().toLowerCase();
+      if (!isValidEmail(cleanEmail)) {
+        fail(400, 'Zadejte prosím platnou e-mailovou adresu.');
+      }
+      const teacher = isAllowedTeacherEmail(db, cleanEmail);
+      if (!teacher) {
+        fail(
+          403,
+          'Přístup zamítnut. Do Helpdesku se mohou přihlásit pouze povolení učitelé. Tento e-mail není na seznamu povolených účtů.'
+        );
+      }
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const otps = loadOtps();
+      otps[cleanEmail] = { code, teacherId: teacher.id, expiresAt: Date.now() + 10 * 60 * 1000 };
+      saveOtps(otps);
+      recordEmail(db, {
+        to: teacher.email,
+        subject: `[${db.settings?.helpdeskTitle || 'SPŠD Helpdesk'}] Ověřovací kód pro přihlášení: ${code}`,
+        body: `Dobrý den, ${teacher.name},\n\nváš jednorázový ověřovací kód pro přihlášení je:\n\n${code}\n\n(GitHub Pages běží jako statická ukázka bez SMTP serveru – pro reálné odesílání na Outlook spusťte Node.js server s nastaveným Outlook SMTP.)`,
+        ticketId: null,
+      });
+      saveDb(db);
+      return {
+        ok: true,
+        email: teacher.email,
+        teacherName: teacher.name,
+        deliveryMode: 'demo',
+        demoCode: code,
+      };
+    }
+
+    if (method === 'POST' && cleanPath === '/api/auth/teacher/verify-code') {
+      const cleanEmail = String(body.email || '').trim().toLowerCase();
+      const teacher = isAllowedTeacherEmail(db, cleanEmail);
+      if (!teacher) {
+        fail(403, 'Přístup zamítnut. Tento e-mail není na seznamu povolených učitelů.');
+      }
+      const otps = loadOtps();
+      const entry = otps[cleanEmail];
+      const cleanCode = String(body.code || '').replace(/\s+/g, '');
+      if (!entry || Date.now() > entry.expiresAt) {
+        fail(401, 'Ověřovací kód vypršel nebo nebyl vyžádán.');
+      }
+      if (entry.code !== cleanCode) {
+        fail(401, 'Neplatný ověřovací kód.');
+      }
+      delete otps[cleanEmail];
+      saveOtps(otps);
+      const token = `teacher_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      const sessions = loadSessions();
+      sessions[token] = { teacherId: teacher.id, email: cleanEmail, createdAt: Date.now() };
+      saveSessions(sessions);
+      return { token, teacher: sanitizeTeacher(teacher) };
+    }
+
+    if (method === 'POST' && cleanPath === '/api/auth/teacher/logout') {
+      const tHeader = headers['X-Teacher-Token'] || headers['x-teacher-token'] || '';
+      if (tHeader) {
+        const sessions = loadSessions();
+        delete sessions[tHeader];
+        saveSessions(sessions);
+      }
+      return { ok: true };
     }
 
     // BOOTSTRAP
     if (method === 'GET' && cleanPath === '/api/bootstrap') {
       const currentAdmin = getAuthAdmin(db, headers);
-      const tickets = db.tickets
+      const currentTeacher = getAuthTeacher(db, headers);
+      if (!currentAdmin && !currentTeacher) {
+        return {
+          authenticated: false,
+          currentAdmin: null,
+          currentTeacher: null,
+          settings: db.settings,
+          mailMode: getMailMode(db),
+          employees: [],
+          categories: [],
+          admins: [],
+          teachers: [],
+          mailConfig: null,
+          tickets: [],
+          emails: [],
+          stats: { total: 0, open: 0, newCount: 0, resolved: 0, emailsCount: 0 },
+        };
+      }
+      const isAdmin = Boolean(currentAdmin);
+      const teacherEmailLower = currentTeacher ? currentTeacher.email.toLowerCase() : '';
+      const visibleRawTickets = isAdmin
+        ? db.tickets
+        : db.tickets.filter((t) => String(t.teacherEmail || '').toLowerCase() === teacherEmailLower);
+      const tickets = visibleRawTickets
         .map((t) => enrichTicket(db, t))
         .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+      const visibleTicketIds = new Set(tickets.map((t) => t.id));
+      const visibleEmails = isAdmin
+        ? db.emails
+        : db.emails.filter(
+            (em) =>
+              (em.ticketId && visibleTicketIds.has(em.ticketId)) ||
+              String(em.to || '').toLowerCase() === teacherEmailLower ||
+              String(em.from || '').toLowerCase() === teacherEmailLower
+          );
       return {
+        authenticated: true,
         currentAdmin,
+        currentTeacher,
         settings: db.settings,
         mailMode: getMailMode(db),
         employees: db.employees,
         categories: db.categories,
-        admins: currentAdmin ? (db.admins || []).map(sanitizeAdmin) : [],
+        admins: isAdmin ? (db.admins || []).map(sanitizeAdmin) : [],
+        teachers: isAdmin ? (db.teachers || []).map(sanitizeTeacher) : [],
+        mailConfig: isAdmin
+          ? {
+              smtpHost: 'smtp.office365.com',
+              smtpPort: 587,
+              smtpSecure: false,
+              smtpUser: '',
+              hasSmtpPass: false,
+              imapHost: 'outlook.office365.com',
+              imapPort: 993,
+              imapSecure: true,
+              imapUser: '',
+              hasImapPass: false,
+              imapPollSeconds: 30,
+              outlookCopyEmail: '',
+            }
+          : null,
         tickets,
-        emails: db.emails,
+        emails: visibleEmails,
         stats: {
-          total: db.tickets.length,
-          open: db.tickets.filter((t) => t.status !== 'Vyřešeno').length,
-          newCount: db.tickets.filter((t) => t.status === 'Nový').length,
-          resolved: db.tickets.filter((t) => t.status === 'Vyřešeno').length,
-          emailsCount: db.emails.length,
+          total: tickets.length,
+          open: tickets.filter((t) => t.status !== 'Vyřešeno').length,
+          newCount: tickets.filter((t) => t.status === 'Nový').length,
+          resolved: tickets.filter((t) => t.status === 'Vyřešeno').length,
+          emailsCount: visibleEmails.length,
         },
       };
     }
 
     // ROUTING PREVIEW
     if (method === 'POST' && cleanPath === '/api/routing/preview') {
+      requireTeacherOrAdmin(db, headers);
       return routeTicket(db, {
         title: body.title || '',
         description: body.description || '',
@@ -521,9 +717,16 @@
     // TICKETS
     const ticketMatch = cleanPath.match(/^\/api\/tickets\/(\d+)$/);
     if (method === 'GET' && ticketMatch) {
+      const authCtx = requireTeacherOrAdmin(db, headers);
       const id = Number(ticketMatch[1]);
       const ticket = db.tickets.find((t) => t.id === id);
       if (!ticket) fail(404, 'Tiket nebyl nalezen.');
+      if (
+        !authCtx.admin &&
+        String(ticket.teacherEmail || '').toLowerCase() !== String(authCtx.teacher.email || '').toLowerCase()
+      ) {
+        fail(403, 'Nemáte oprávnění zobrazit cizí tiket.');
+      }
       const messages = db.messages
         .filter((m) => m.ticketId === id)
         .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
@@ -531,11 +734,17 @@
     }
 
     if (method === 'POST' && cleanPath === '/api/tickets') {
+      const authCtx = requireTeacherOrAdmin(db, headers);
       const { title, description, teacherName, teacherEmail, room = '', categoryId = 'auto', priority = 'Normální' } = body;
-      if (!title?.trim() || !description?.trim() || !teacherName?.trim() || !teacherEmail?.trim()) {
+      const effectiveTeacherEmail = !authCtx.admin && authCtx.teacher ? authCtx.teacher.email : teacherEmail;
+      const effectiveTeacherName =
+        !authCtx.admin && authCtx.teacher
+          ? String(teacherName || authCtx.teacher.name || '').trim()
+          : String(teacherName || '').trim();
+      if (!title?.trim() || !description?.trim() || !effectiveTeacherName || !effectiveTeacherEmail?.trim()) {
         fail(400, 'Vyplňte prosím jméno učitele, e-mail, předmět i popis problému.');
       }
-      if (!isValidEmail(teacherEmail)) {
+      if (!isValidEmail(effectiveTeacherEmail)) {
         fail(400, 'Zadejte prosím platnou e-mailovou adresu učitele.');
       }
       const routing = routeTicket(db, { title, description, categoryId });
@@ -544,8 +753,8 @@
         id: db.nextTicketId++,
         title: title.trim(),
         description: description.trim(),
-        teacherName: teacherName.trim(),
-        teacherEmail: teacherEmail.trim(),
+        teacherName: effectiveTeacherName,
+        teacherEmail: effectiveTeacherEmail.trim(),
         room: room.trim() || 'Neuvedeno',
         categoryId: routing.category.id,
         categoryName: routing.category.name,
@@ -600,19 +809,27 @@
 
     const msgMatch = cleanPath.match(/^\/api\/tickets\/(\d+)\/messages$/);
     if (method === 'POST' && msgMatch) {
+      const authCtx = requireTeacherOrAdmin(db, headers);
       const id = Number(msgMatch[1]);
       const ticket = db.tickets.find((t) => t.id === id);
       if (!ticket) fail(404, 'Tiket nebyl nalezen.');
+      if (
+        !authCtx.admin &&
+        String(ticket.teacherEmail || '').toLowerCase() !== String(authCtx.teacher.email || '').toLowerCase()
+      ) {
+        fail(403, 'Nemáte oprávnění psát do cizího tiketu.');
+      }
       const { body: msgBody, authorType = 'staff', sendEmailCopy = true } = body;
       if (!msgBody || !String(msgBody).trim()) fail(400, 'Text zprávy nemůže být prázdný.');
-      if (authorType !== 'staff' && authorType !== 'teacher') fail(400, 'Neplatný typ autora zprávy.');
+      const effectiveAuthorType = !authCtx.admin ? 'teacher' : authorType;
+      if (effectiveAuthorType !== 'staff' && effectiveAuthorType !== 'teacher') fail(400, 'Neplatný typ autora zprávy.');
 
       const nowIso = new Date().toISOString();
       const assignee = db.employees.find((e) => e.id === ticket.assigneeId) || db.employees[0] || {
         name: 'Podpora',
         email: getMailMode(db).helpdeskEmail,
       };
-      const isStaff = authorType === 'staff';
+      const isStaff = effectiveAuthorType === 'staff';
       const message = {
         id: db.nextMessageId++,
         ticketId: ticket.id,
@@ -652,6 +869,7 @@
     }
 
     if (method === 'PATCH' && ticketMatch) {
+      requireAdmin(db, headers);
       const id = Number(ticketMatch[1]);
       const ticket = db.tickets.find((t) => t.id === id);
       if (!ticket) fail(404, 'Tiket nebyl nalezen.');
@@ -733,15 +951,19 @@
 
     // SIMULATE INBOUND EMAIL
     if (method === 'POST' && cleanPath === '/api/emails/simulate-inbound') {
+      const authCtx = requireTeacherOrAdmin(db, headers);
       const { fromEmail, fromName, subject, body: rawBody } = body;
-      if (!fromEmail?.trim() || !rawBody?.trim()) {
+      const effectiveFromEmail = !authCtx.admin && authCtx.teacher ? authCtx.teacher.email : fromEmail;
+      const effectiveFromName =
+        !authCtx.admin && authCtx.teacher ? String(fromName || authCtx.teacher.name || '').trim() : fromName;
+      if (!effectiveFromEmail?.trim() || !rawBody?.trim()) {
         fail(400, 'Zadejte prosím e-mail odesílatele a text zprávy.');
       }
-      if (!isValidEmail(fromEmail)) {
+      if (!isValidEmail(effectiveFromEmail)) {
         fail(400, 'Zadejte prosím platnou e-mailovou adresu odesílatele.');
       }
       const cfg = getMailMode(db);
-      const cleanFrom = String(fromEmail).trim().toLowerCase();
+      const cleanFrom = String(effectiveFromEmail).trim().toLowerCase();
       const cleanSubject = String(subject || '').trim() || '(Bez předmětu)';
       if (
         cleanFrom === cfg.helpdeskEmail.trim().toLowerCase() ||
@@ -753,7 +975,7 @@
       const cleanText = stripEmailQuote(rawBody);
       const idMatch = cleanSubject.match(/\[Tiket\s*#(\d+)\]/i);
       const ticketId = idMatch ? Number(idMatch[1]) : null;
-      const explicitFromName = String(fromName || '').trim();
+      const explicitFromName = String(effectiveFromName || '').trim();
       const fallbackNameFromEmail = cleanFrom
         .split('@')[0]
         .split(/[._-]/)
@@ -909,6 +1131,79 @@
       if (helpdeskEmail?.trim()) db.settings.helpdeskEmail = helpdeskEmail.trim();
       saveDb(db);
       return { settings: db.settings };
+    }
+
+    if (method === 'PATCH' && cleanPath === '/api/settings/mail') {
+      requireAdmin(db, headers);
+      fail(
+        400,
+        'GitHub Pages je statický hosting a neumí sám odesílat SMTP e-maily. Pro ostré posílání přímo na Outlook spusťte server (START.bat / Node.js nebo Render.com).'
+      );
+    }
+
+    if (method === 'POST' && cleanPath === '/api/settings/test-email') {
+      requireAdmin(db, headers);
+      fail(
+        400,
+        'Testovací SMTP e-mail vyžaduje běžící Node.js server (GitHub Pages běží jen v prohlížeči).'
+      );
+    }
+
+    // TEACHERS WHITELIST
+    if (method === 'GET' && cleanPath === '/api/teachers') {
+      requireAdmin(db, headers);
+      return { teachers: (db.teachers || []).map(sanitizeTeacher) };
+    }
+
+    if (method === 'POST' && cleanPath === '/api/teachers') {
+      requireAdmin(db, headers);
+      const { name, email } = body;
+      if (!name?.trim() || !email?.trim()) fail(400, 'Vyplňte prosím jméno a e-mail učitele.');
+      if (!isValidEmail(email)) fail(400, 'Zadejte prosím platnou e-mailovou adresu učitele.');
+      const cleanEmail = email.trim().toLowerCase();
+      if ((db.teachers || []).some((t) => String(t.email || '').toLowerCase() === cleanEmail)) {
+        fail(409, 'Tento učitelský e-mail už je na seznamu povolených.');
+      }
+      const teacher = {
+        id: (db.nextTeacherId = (db.nextTeacherId || 1) + 1) - 1,
+        name: name.trim(),
+        email: cleanEmail,
+        active: true,
+        createdAt: new Date().toISOString(),
+      };
+      db.teachers = db.teachers || [];
+      db.teachers.push(teacher);
+      saveDb(db);
+      return { teacher: sanitizeTeacher(teacher) };
+    }
+
+    const teacherMatch = cleanPath.match(/^\/api\/teachers\/(\d+)$/);
+    if (method === 'PATCH' && teacherMatch) {
+      requireAdmin(db, headers);
+      const teacher = (db.teachers || []).find((t) => t.id === Number(teacherMatch[1]));
+      if (!teacher) fail(404, 'Učitel nebyl nalezen.');
+      if (body.email !== undefined) {
+        const cleanEmail = String(body.email).trim().toLowerCase();
+        if (!isValidEmail(cleanEmail)) fail(400, 'Zadejte prosím platnou e-mailovou adresu.');
+        if (db.teachers.some((t) => t.id !== teacher.id && String(t.email || '').toLowerCase() === cleanEmail)) {
+          fail(409, 'Jiný záznam už tento e-mail používá.');
+        }
+        teacher.email = cleanEmail;
+      }
+      if (body.name?.trim()) teacher.name = body.name.trim();
+      if (typeof body.active === 'boolean') teacher.active = body.active;
+      saveDb(db);
+      return { teacher: sanitizeTeacher(teacher) };
+    }
+
+    if (method === 'DELETE' && teacherMatch) {
+      requireAdmin(db, headers);
+      const id = Number(teacherMatch[1]);
+      const idx = (db.teachers || []).findIndex((t) => t.id === id);
+      if (idx === -1) fail(404, 'Učitel nebyl nalezen.');
+      db.teachers.splice(idx, 1);
+      saveDb(db);
+      return { ok: true };
     }
 
     // ADMINS

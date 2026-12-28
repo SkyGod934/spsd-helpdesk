@@ -1,13 +1,20 @@
 const TOKEN_KEY = 'spsd_helpdesk_admin_token';
+const TEACHER_TOKEN_KEY = 'spsd_helpdesk_teacher_token';
 
 const state = {
   adminToken: localStorage.getItem(TOKEN_KEY) || '',
+  teacherToken: localStorage.getItem(TEACHER_TOKEN_KEY) || '',
+  authenticated: false,
   currentAdmin: null,
+  currentTeacher: null,
+  pendingTeacherEmail: '',
   settings: null,
   mailMode: null,
+  mailConfig: null,
   employees: [],
   categories: [],
   admins: [],
+  teachers: [],
   tickets: [],
   emails: [],
   stats: {},
@@ -16,7 +23,7 @@ const state = {
   selectedEmailId: null,
   composerRole: 'staff',
   activeView: 'tickets',
-  activeAdminTab: 'admins',
+  activeAdminTab: 'teachers',
 };
 
 let useStaticDemoApi = Boolean(
@@ -31,12 +38,16 @@ async function api(url, options = {}) {
   if (state.adminToken) {
     headers.Authorization = `Bearer ${state.adminToken}`;
   }
+  if (state.teacherToken) {
+    headers['X-Teacher-Token'] = state.teacherToken;
+  }
   if (useStaticDemoApi && window.StaticDemoApi) {
     try {
       return await window.StaticDemoApi.handleRequest(url, { ...options, headers });
     } catch (err) {
-      if (err && err.status === 401 && state.adminToken) {
-        clearAdminSession();
+      if (err && err.status === 401 && !url.startsWith('/api/auth/')) {
+        if (state.adminToken) clearAdminSession();
+        if (state.teacherToken) clearTeacherSession();
       }
       throw new Error((err && err.message) || 'Chyba lokálního demo režimu.');
     }
@@ -44,8 +55,9 @@ async function api(url, options = {}) {
   const res = await fetch(url, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && state.adminToken) {
-      clearAdminSession();
+    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+      if (state.adminToken) clearAdminSession();
+      if (state.teacherToken) clearTeacherSession();
     }
     throw new Error(data.error || 'Chyba při komunikaci se serverem.');
   }
@@ -62,6 +74,18 @@ function clearAdminSession() {
   state.adminToken = '';
   state.currentAdmin = null;
   localStorage.removeItem(TOKEN_KEY);
+}
+
+function setTeacherSession(token, teacher) {
+  state.teacherToken = token;
+  state.currentTeacher = teacher;
+  localStorage.setItem(TEACHER_TOKEN_KEY, token);
+}
+
+function clearTeacherSession() {
+  state.teacherToken = '';
+  state.currentTeacher = null;
+  localStorage.removeItem(TEACHER_TOKEN_KEY);
 }
 
 function normalizeCzech(text) {
@@ -137,19 +161,57 @@ function switchAdminTab(tabName) {
 // ==============================================================================
 async function refreshAll(selectTicketId = null) {
   const data = await api('/api/bootstrap');
+  state.authenticated = Boolean(data.authenticated);
   state.currentAdmin = data.currentAdmin;
+  state.currentTeacher = data.currentTeacher || null;
   if (!data.currentAdmin && state.adminToken) {
     clearAdminSession();
   }
+  if (!data.currentTeacher && state.teacherToken) {
+    clearTeacherSession();
+  }
   state.settings = data.settings;
   state.mailMode = data.mailMode;
-  state.employees = data.employees;
-  state.categories = data.categories;
+  state.mailConfig = data.mailConfig || null;
+  state.employees = data.employees || [];
+  state.categories = data.categories || [];
   state.admins = data.admins || [];
-  state.tickets = data.tickets;
-  state.emails = data.emails;
-  state.stats = data.stats;
+  state.teachers = data.teachers || [];
+  state.tickets = data.tickets || [];
+  state.emails = data.emails || [];
+  state.stats = data.stats || {};
 
+  const authGate = document.getElementById('authGate');
+  const appShell = document.getElementById('appShell');
+
+  if (state.settings) {
+    const title = state.settings.helpdeskTitle || 'SPŠD Helpdesk';
+    const school = state.settings.schoolName || 'SPŠ dopravní Motol';
+    document.getElementById('gateBrandTitle').textContent = title;
+    document.getElementById('gateBrandSub').textContent = `${school} · Přístup jen pro učitele`;
+    document.title = `${title} – ${school}`;
+  }
+
+  if (!state.authenticated) {
+    authGate.classList.remove('hidden');
+    appShell.classList.add('hidden');
+    const hint = document.getElementById('teacherMailHint');
+    if (hint) {
+      hint.innerHTML = state.mailMode?.smtpEnabled
+        ? `Outlook SMTP je aktivní (<code>${escapeHtml(state.mailMode.smtpHost || 'Outlook')}</code>). Po zadání povoleného učitelského e-mailu vám kód přijde přímo do Outlooku.`
+        : `Přihlásit se mohou pouze povolení učitelé. E-mail brána běží zatím v Demo režimu (po nastavení Outlook SMTP v Administraci budou kódy chodit přímo do Outlooku).`;
+    }
+    return;
+  }
+
+  authGate.classList.add('hidden');
+  appShell.classList.remove('hidden');
+
+  if (!state.currentAdmin && state.currentTeacher) {
+    state.composerRole = 'teacher';
+  }
+
+  syncTeacherFormFields();
   renderSidebarStatus();
   renderTopStats();
   populateSelects();
@@ -170,7 +232,7 @@ async function refreshAll(selectTicketId = null) {
     document.getElementById('ticketDetailPane').innerHTML = `
       <div class="empty-state" style="margin:auto;max-width:440px;">
         <h3 style="font-size:17px;color:#0f172a;margin-bottom:8px;">Helpdesk je čistý a připravený</h3>
-        <p style="margin-bottom:18px;">Zatím tu nejsou žádné tikety. Můžete rovnou vyzkoušet nahlášení problému přes webový portál nebo nasimulovat příchozí e-mail od učitele.</p>
+        <p style="margin-bottom:18px;">Zatím tu nejsou žádné tikety. Můžete rovnou vyzkoušet nahlášení problému přes webový portál nebo nasimulovat příchozí e-mail.</p>
         <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
           <button type="button" class="btn-primary" id="btnEmptyNewTicket">+ Nahlásit první problém</button>
           <button type="button" class="btn-secondary" id="btnEmptySimEmail">Vyzkoušet e-mail</button>
@@ -186,6 +248,33 @@ async function refreshAll(selectTicketId = null) {
 
   renderEmailView();
   renderAdminView();
+}
+
+function syncTeacherFormFields() {
+  const nameInput = document.getElementById('fTeacherName');
+  const emailInput = document.getElementById('fTeacherEmail');
+  const inFromName = document.getElementById('inFromName');
+  const inFromEmail = document.getElementById('inFromEmail');
+
+  if (!state.currentAdmin && state.currentTeacher) {
+    if (!nameInput.value.trim()) nameInput.value = state.currentTeacher.name || '';
+    emailInput.value = state.currentTeacher.email || '';
+    emailInput.readOnly = true;
+    emailInput.classList.add('teacher-email-locked');
+    if (inFromName && !inFromName.value.trim()) inFromName.value = state.currentTeacher.name || '';
+    if (inFromEmail) {
+      inFromEmail.value = state.currentTeacher.email || '';
+      inFromEmail.readOnly = true;
+      inFromEmail.classList.add('teacher-email-locked');
+    }
+  } else {
+    emailInput.readOnly = false;
+    emailInput.classList.remove('teacher-email-locked');
+    if (inFromEmail) {
+      inFromEmail.readOnly = false;
+      inFromEmail.classList.remove('teacher-email-locked');
+    }
+  }
 }
 
 function renderSidebarStatus() {
@@ -206,7 +295,7 @@ function renderSidebarStatus() {
     lockBadge.className = 'nav-badge unlocked';
     adminBox.innerHTML = `
       <div class="admin-logged-row">
-        <div>
+        <div style="min-width:0;">
           <div class="admin-logged-badge">Přihlášen Admin</div>
           <div class="admin-logged-name">${escapeHtml(state.currentAdmin.name)}</div>
         </div>
@@ -214,6 +303,27 @@ function renderSidebarStatus() {
       </div>
     `;
     document.getElementById('btnSidebarLogout').addEventListener('click', handleLogout);
+  } else if (state.currentTeacher) {
+    lockBadge.textContent = 'Zamčeno';
+    lockBadge.className = 'nav-badge muted';
+    adminBox.innerHTML = `
+      <div class="admin-logged-row" style="margin-bottom:8px;">
+        <div style="min-width:0;">
+          <div class="admin-logged-badge" style="color:#60a5fa;">Přihlášen Učitel</div>
+          <div class="admin-logged-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(state.currentTeacher.name)}</div>
+          <div style="font-size:11px;color:#94a3b8;word-break:break-all;">${escapeHtml(state.currentTeacher.email)}</div>
+        </div>
+        <button type="button" class="btn-logout-mini" id="btnTeacherLogout">Odhlásit</button>
+      </div>
+      <button type="button" class="btn-admin-login-side" id="btnSidebarLogin">
+        Přihlásit se jako Admin
+      </button>
+    `;
+    document.getElementById('btnTeacherLogout').addEventListener('click', handleTeacherLogout);
+    document.getElementById('btnSidebarLogin').addEventListener('click', () => {
+      document.getElementById('adminLoginModal').classList.remove('hidden');
+      document.getElementById('modalAdminPass').focus();
+    });
   } else {
     lockBadge.textContent = 'Zamčeno';
     lockBadge.className = 'nav-badge muted';
@@ -232,10 +342,10 @@ function renderSidebarStatus() {
   const dot = document.querySelector('#sidebarMailStatus .status-dot');
   dot.className = `status-dot ${isLive ? 'live' : 'demo'}`;
   document.getElementById('mailModeLabel').textContent = isLive
-    ? 'E-mail: Aktivní SMTP'
+    ? 'Outlook: Aktivní SMTP'
     : 'E-mail: Demo simulátor';
   document.getElementById('helpdeskEmailLabel').textContent =
-    state.mailMode?.helpdeskEmail || 'podpora@sps-dopravni.cz';
+    state.mailMode?.smtpUser || state.mailMode?.helpdeskEmail || 'podpora@sps-dopravni.cz';
   document.getElementById('modalTargetEmail').textContent =
     state.mailMode?.helpdeskEmail || 'podpora@sps-dopravni.cz';
 }
@@ -293,6 +403,8 @@ async function handleLogin(username, password) {
     document.getElementById('adminLoginModal').classList.add('hidden');
     document.getElementById('modalAdminPass').value = '';
     document.getElementById('inlineAdminPass').value = '';
+    const gatePass = document.getElementById('gateAdminPass');
+    if (gatePass) gatePass.value = '';
     toast(`Přihlášen jako administrátor (${res.admin.name}).`);
     await refreshAll(state.selectedTicketId);
   } catch (err) {
@@ -307,6 +419,17 @@ async function handleLogout() {
   clearAdminSession();
   toast('Byl jste odhlášen z administrace.');
   await refreshAll(state.selectedTicketId);
+}
+
+async function handleTeacherLogout() {
+  try {
+    await api('/api/auth/teacher/logout', { method: 'POST' });
+  } catch (_) {}
+  clearTeacherSession();
+  state.selectedTicketId = null;
+  state.selectedEmailId = null;
+  toast('Byl(a) jste odhlášen(a) z Helpdesku.');
+  await refreshAll();
 }
 
 // ==============================================================================
@@ -451,12 +574,14 @@ function renderTicketDetail(ticket, messages) {
           <h2>${escapeHtml(ticket.title)}</h2>
         </div>
         <div class="detail-controls">
-          <select id="detailStatusSelect" title="Změnit stav">${statusOptions}</select>
-          <select id="detailPrioritySelect" title="Změnit prioritu">${priorityOptions}</select>
-          <select id="detailAssigneeSelect" title="Přiřazený zaměstnanec">${assigneeOptions}</select>
           ${
             state.currentAdmin
-              ? `<button type="button" class="btn-danger" id="btnDeleteTicket">Smazat</button>`
+              ? `
+            <select id="detailStatusSelect" title="Změnit stav">${statusOptions}</select>
+            <select id="detailPrioritySelect" title="Změnit prioritu">${priorityOptions}</select>
+            <select id="detailAssigneeSelect" title="Přiřazený zaměstnanec">${assigneeOptions}</select>
+            <button type="button" class="btn-danger" id="btnDeleteTicket">Smazat</button>
+          `
               : ''
           }
         </div>
@@ -476,6 +601,9 @@ function renderTicketDetail(ticket, messages) {
     <div class="chat-stream" id="chatStream">${msgHtml}</div>
 
     <form class="chat-composer" id="chatComposerForm">
+      ${
+        state.currentAdmin
+          ? `
       <div class="composer-top">
         <div class="role-switch">
           <button type="button" class="${state.composerRole === 'staff' ? 'active' : ''}" data-role="staff">
@@ -490,11 +618,20 @@ function renderTicketDetail(ticket, messages) {
           Poslat odpověď zároveň na e-mail učitele
         </label>
       </div>
+      `
+          : `
+      <div class="composer-top">
+        <span style="font-size:12.5px;color:#475569;font-weight:600;">
+          Odepisujete jako učitel: ${escapeHtml(state.currentTeacher?.name || ticket.teacherName)} (${escapeHtml(state.currentTeacher?.email || ticket.teacherEmail)})
+        </span>
+      </div>
+      `
+      }
       <div class="composer-input-row">
         <textarea id="chatMessageInput" placeholder="${
-          state.composerRole === 'staff'
+          state.currentAdmin && state.composerRole === 'staff'
             ? 'Napište odpověď učiteli (odejde i jako e-mail s [Tiket #' + ticket.id + '])...'
-            : 'Napište doplnění za učitele do webového chatu...'
+            : 'Napište zprávu řešiteli do webového chatu...'
         }" required></textarea>
         <button type="submit" class="btn-primary">Odeslat</button>
       </div>
@@ -504,7 +641,7 @@ function renderTicketDetail(ticket, messages) {
   const chatStream = document.getElementById('chatStream');
   chatStream.scrollTop = chatStream.scrollHeight;
 
-  document.getElementById('detailStatusSelect').addEventListener('change', async (e) => {
+  document.getElementById('detailStatusSelect')?.addEventListener('change', async (e) => {
     try {
       await api(`/api/tickets/${ticket.id}`, {
         method: 'PATCH',
@@ -518,7 +655,7 @@ function renderTicketDetail(ticket, messages) {
     }
   });
 
-  document.getElementById('detailPrioritySelect').addEventListener('change', async (e) => {
+  document.getElementById('detailPrioritySelect')?.addEventListener('change', async (e) => {
     try {
       await api(`/api/tickets/${ticket.id}`, {
         method: 'PATCH',
@@ -532,7 +669,7 @@ function renderTicketDetail(ticket, messages) {
     }
   });
 
-  document.getElementById('detailAssigneeSelect').addEventListener('change', async (e) => {
+  document.getElementById('detailAssigneeSelect')?.addEventListener('change', async (e) => {
     try {
       await api(`/api/tickets/${ticket.id}`, {
         method: 'PATCH',
@@ -886,6 +1023,65 @@ function renderAdminView() {
   locked.classList.add('hidden');
   unlocked.classList.remove('hidden');
 
+  // 0. Tabulka povolených učitelů (whitelist)
+  const teachersBody = document.getElementById('teachersTableBody');
+  if (teachersBody) {
+    teachersBody.innerHTML = state.teachers.length
+      ? state.teachers
+          .map(
+            (t) => `
+          <tr data-teacher-id="${t.id}">
+            <td><strong>${escapeHtml(t.name)}</strong></td>
+            <td><code>${escapeHtml(t.email)}</code></td>
+            <td>
+              <span class="pill ${t.active ? 'pill-status-Vyřešeno' : 'pill-prio-Vysoká'}">
+                ${t.active ? 'Povolený přístup' : 'Blokováno'}
+              </span>
+            </td>
+            <td style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="btn-secondary btn-sm btn-toggle-teacher" data-active="${t.active}">
+                ${t.active ? 'Zakázat' : 'Povolit'}
+              </button>
+              <button type="button" class="btn-danger btn-delete-teacher">Odebrat</button>
+            </td>
+          </tr>
+        `
+          )
+          .join('')
+      : `<tr><td colspan="4" style="text-align:center;color:#64748b;padding:18px;">Zatím nejsou povoleni žádní učitelé.</td></tr>`;
+
+    teachersBody.querySelectorAll('.btn-toggle-teacher').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.closest('tr').dataset.teacherId);
+        const nextActive = btn.dataset.active !== 'true';
+        try {
+          await api(`/api/teachers/${id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ active: nextActive }),
+          });
+          toast(nextActive ? 'Přístup učitele byl povolen.' : 'Přístup učitele byl zablokován.');
+          await refreshAll(state.selectedTicketId);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+
+    teachersBody.querySelectorAll('.btn-delete-teacher').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.closest('tr').dataset.teacherId);
+        if (!confirm('Opravdu chcete odebrat tento e-mail ze seznamu povolených učitelů?')) return;
+        try {
+          await api(`/api/teachers/${id}`, { method: 'DELETE' });
+          toast('Učitel byl odebrán ze seznamu povolených.');
+          await refreshAll(state.selectedTicketId);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  }
+
   // 1. Tabulka administrátorů
   const adminsBody = document.getElementById('adminsTableBody');
   adminsBody.innerHTML = state.admins
@@ -1101,11 +1297,28 @@ function renderAdminView() {
     });
   });
 
-  // 4. Nastavení školy
+  // 4. Nastavení školy & Outlook SMTP/IMAP
   if (state.settings) {
     document.getElementById('setHelpdeskTitle').value = state.settings.helpdeskTitle || '';
     document.getElementById('setSchoolName').value = state.settings.schoolName || '';
     document.getElementById('setHelpdeskEmail').value = state.settings.helpdeskEmail || '';
+  }
+  if (state.mailConfig) {
+    document.getElementById('setSmtpHost').value = state.mailConfig.smtpHost || '';
+    document.getElementById('setSmtpPort').value = state.mailConfig.smtpPort || 587;
+    document.getElementById('setSmtpUser').value = state.mailConfig.smtpUser || '';
+    document.getElementById('setSmtpPass').value = '';
+    document.getElementById('setOutlookCopy').value = state.mailConfig.outlookCopyEmail || '';
+    document.getElementById('setImapHost').value = state.mailConfig.imapHost || '';
+    document.getElementById('setImapPort').value = state.mailConfig.imapPort || 993;
+    document.getElementById('setImapUser').value = state.mailConfig.imapUser || '';
+    document.getElementById('setImapPass').value = '';
+    const statusEl = document.getElementById('outlookPassStatus');
+    if (statusEl) {
+      statusEl.textContent = state.mailConfig.hasSmtpPass
+        ? '✓ Heslo pro Outlook SMTP je uloženo'
+        : 'SMTP heslo zatím není nastaveno';
+    }
   }
 }
 
@@ -1113,6 +1326,106 @@ function renderAdminView() {
 // INICIALIZACE UDÁLOSTÍ
 // ==============================================================================
 function initEvents() {
+  // Přepínání tabů na přihlašovací bráně (Učitel / Administrátor)
+  document.querySelectorAll('.auth-mode-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.authTab;
+      document.querySelectorAll('.auth-mode-tab').forEach((b) => b.classList.toggle('active', b === btn));
+      document.getElementById('authPanelTeacher').classList.toggle('active', tab === 'teacher');
+      document.getElementById('authPanelAdmin').classList.toggle('active', tab === 'admin');
+    });
+  });
+
+  // Přihlášení učitele – Krok 1: žádost o 6místný kód na Outlook
+  const teacherErrEl = document.getElementById('teacherAuthError');
+  const showTeacherErr = (msg) => {
+    if (!msg) {
+      teacherErrEl.textContent = '';
+      teacherErrEl.classList.add('hidden');
+    } else {
+      teacherErrEl.textContent = msg;
+      teacherErrEl.classList.remove('hidden');
+    }
+  };
+
+  document.getElementById('teacherRequestCodeForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showTeacherErr('');
+    const emailInput = document.getElementById('teacherLoginEmail');
+    const submitBtn = document.getElementById('btnRequestTeacherCode');
+    const email = emailInput.value.trim();
+    submitBtn.disabled = true;
+    try {
+      const res = await api('/api/auth/teacher/request-code', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      });
+      state.pendingTeacherEmail = res.email;
+      const infoEl = document.getElementById('teacherCodeInfo');
+      if (res.deliveryMode === 'smtp') {
+        infoEl.innerHTML = `Ověřovací kód byl odeslán přímo na váš Outlook <strong>${escapeHtml(res.email)}</strong>. Zkontrolujte schránku (případně složku Nevyžádaná pošta) a zadejte 6místný kód níže.`;
+      } else {
+        infoEl.innerHTML = `E-mail <strong>${escapeHtml(res.email)}</strong> byl ověřen na seznamu povolených učitelů.<br />${
+          res.smtpError
+            ? `<span style="color:#b91c1c;">Pozn.: Outlook SMTP vrátil chybu (${escapeHtml(res.smtpError)}).</span><br />`
+            : 'Outlook SMTP není zatím nastaven – jednorázový kód pro přihlášení je: '
+        }<strong><code>${escapeHtml(res.demoCode)}</code></strong>`;
+      }
+      document.getElementById('teacherRequestCodeForm').classList.add('hidden');
+      document.getElementById('teacherVerifyCodeForm').classList.remove('hidden');
+      document.getElementById('teacherLoginCode').value = '';
+      document.getElementById('teacherLoginCode').focus();
+    } catch (err) {
+      showTeacherErr(err.message);
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnTeacherBackToEmail').addEventListener('click', () => {
+    showTeacherErr('');
+    document.getElementById('teacherVerifyCodeForm').classList.add('hidden');
+    document.getElementById('teacherRequestCodeForm').classList.remove('hidden');
+    document.getElementById('teacherLoginEmail').focus();
+  });
+
+  // Přihlášení učitele – Krok 2: ověření 6místného kódu
+  document.getElementById('teacherVerifyCodeForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showTeacherErr('');
+    const code = document.getElementById('teacherLoginCode').value.trim();
+    const submitBtn = document.getElementById('btnVerifyTeacherCode');
+    submitBtn.disabled = true;
+    try {
+      const res = await api('/api/auth/teacher/verify-code', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: state.pendingTeacherEmail || document.getElementById('teacherLoginEmail').value.trim(),
+          code,
+        }),
+      });
+      setTeacherSession(res.token, res.teacher);
+      document.getElementById('teacherVerifyCodeForm').classList.add('hidden');
+      document.getElementById('teacherRequestCodeForm').classList.remove('hidden');
+      document.getElementById('teacherLoginCode').value = '';
+      toast(`Vítejte, ${res.teacher.name}! Přihlášení učitele bylo úspěšné.`);
+      await refreshAll();
+    } catch (err) {
+      showTeacherErr(err.message);
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  // Přihlášení admina z úvodní brány
+  document.getElementById('gateAdminLoginForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleLogin(
+      document.getElementById('gateAdminUser').value,
+      document.getElementById('gateAdminPass').value
+    );
+  });
+
   document.querySelectorAll('[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
@@ -1365,6 +1678,95 @@ function initEvents() {
       await refreshAll(state.selectedTicketId);
     } catch (err) {
       toast(err.message, 'error');
+    }
+  });
+
+  // Admin: Přidání povoleného učitele (whitelist)
+  const addTeacherForm = document.getElementById('addTeacherForm');
+  document.getElementById('btnToggleNewTeacher').addEventListener('click', () => addTeacherForm.classList.toggle('hidden'));
+  document.getElementById('btnCancelNewTeacher').addEventListener('click', () => addTeacherForm.classList.add('hidden'));
+  addTeacherForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/teachers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('newTeacherName').value,
+          email: document.getElementById('newTeacherEmail').value,
+        }),
+      });
+      addTeacherForm.reset();
+      addTeacherForm.classList.add('hidden');
+      toast('Učitel byl přidán na seznam povolených účtů.');
+      await refreshAll(state.selectedTicketId);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  // Admin: Outlook SMTP/IMAP předvolby a uložení
+  document.getElementById('btnPresetM365').addEventListener('click', () => {
+    document.getElementById('setSmtpHost').value = 'smtp.office365.com';
+    document.getElementById('setSmtpPort').value = '587';
+    document.getElementById('setImapHost').value = 'outlook.office365.com';
+    document.getElementById('setImapPort').value = '993';
+    toast('Vyplněny servery pro školní Outlook / Microsoft 365.');
+  });
+
+  document.getElementById('btnPresetOutlookCom').addEventListener('click', () => {
+    document.getElementById('setSmtpHost').value = 'smtp-mail.outlook.com';
+    document.getElementById('setSmtpPort').value = '587';
+    document.getElementById('setImapHost').value = 'outlook.office365.com';
+    document.getElementById('setImapPort').value = '993';
+    toast('Vyplněny servery pro osobní Outlook.com.');
+  });
+
+  document.getElementById('outlookMailForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    submitBtn.disabled = true;
+    try {
+      await api('/api/settings/mail', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          smtpHost: document.getElementById('setSmtpHost').value,
+          smtpPort: Number(document.getElementById('setSmtpPort').value) || 587,
+          smtpSecure: false,
+          smtpUser: document.getElementById('setSmtpUser').value,
+          smtpPass: document.getElementById('setSmtpPass').value,
+          outlookCopyEmail: document.getElementById('setOutlookCopy').value,
+          imapHost: document.getElementById('setImapHost').value,
+          imapPort: Number(document.getElementById('setImapPort').value) || 993,
+          imapSecure: true,
+          imapUser: document.getElementById('setImapUser').value,
+          imapPass: document.getElementById('setImapPass').value,
+        }),
+      });
+      toast('Nastavení Outlook SMTP/IMAP bylo uloženo.');
+      await refreshAll(state.selectedTicketId);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  document.getElementById('testOutlookEmailForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    submitBtn.disabled = true;
+    try {
+      const to = document.getElementById('testOutlookTarget').value.trim();
+      await api('/api/settings/test-email', {
+        method: 'POST',
+        body: JSON.stringify({ to }),
+      });
+      toast(`Testovací e-mail byl úspěšně odeslán na Outlook (${to})!`);
+      await refreshAll(state.selectedTicketId);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      submitBtn.disabled = false;
     }
   });
 

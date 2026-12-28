@@ -6,24 +6,45 @@ function getConfig(db = null) {
   const titlePart = db?.settings?.helpdeskTitle?.trim();
   const schoolPart = db?.settings?.schoolName?.trim();
   const composedName = [titlePart, schoolPart].filter(Boolean).join(' – ');
+  const m = db?.settings?.mail || {};
+
+  const smtpHost = (m.smtpHost || process.env.SMTP_HOST || '').trim();
+  const smtpPort = Number(m.smtpPort || process.env.SMTP_PORT || 587);
+  const smtpSecure =
+    typeof m.smtpSecure === 'boolean' && m.smtpHost
+      ? m.smtpSecure
+      : String(process.env.SMTP_SECURE || 'false') === 'true';
+  const smtpUser = (m.smtpUser || process.env.SMTP_USER || '').trim();
+  const smtpPass = m.smtpPass || process.env.SMTP_PASS || '';
+
+  const imapHost = (m.imapHost || process.env.IMAP_HOST || '').trim();
+  const imapPort = Number(m.imapPort || process.env.IMAP_PORT || 993);
+  const imapSecure =
+    typeof m.imapSecure === 'boolean' && m.imapHost
+      ? m.imapSecure
+      : String(process.env.IMAP_SECURE || 'true') !== 'false';
+  const imapUser = (m.imapUser || process.env.IMAP_USER || '').trim();
+  const imapPass = m.imapPass || process.env.IMAP_PASS || '';
+  const imapPollSeconds = Number(m.imapPollSeconds || process.env.IMAP_POLL_SECONDS || 30);
 
   return {
     helpdeskEmail: db?.settings?.helpdeskEmail || process.env.HELPDESK_EMAIL || 'podpora@sps-dopravni.cz',
     helpdeskName: composedName || process.env.HELPDESK_NAME || 'Helpdesk SPŠ dopravní Motol',
+    outlookCopyEmail: (m.outlookCopyEmail || process.env.OUTLOOK_COPY_EMAIL || '').trim(),
     smtp: {
-      host: process.env.SMTP_HOST || '',
-      port: Number(process.env.SMTP_PORT || 587),
-      secure: String(process.env.SMTP_SECURE || 'false') === 'true',
-      user: process.env.SMTP_USER || '',
-      pass: process.env.SMTP_PASS || '',
+      host: smtpHost,
+      port: smtpPort,
+      secure: smtpSecure,
+      user: smtpUser,
+      pass: smtpPass,
     },
     imap: {
-      host: process.env.IMAP_HOST || '',
-      port: Number(process.env.IMAP_PORT || 993),
-      secure: String(process.env.IMAP_SECURE || 'true') !== 'false',
-      user: process.env.IMAP_USER || '',
-      pass: process.env.IMAP_PASS || '',
-      pollSeconds: Number(process.env.IMAP_POLL_SECONDS || 30),
+      host: imapHost,
+      port: imapPort,
+      secure: imapSecure,
+      user: imapUser,
+      pass: imapPass,
+      pollSeconds: imapPollSeconds,
     },
   };
 }
@@ -33,52 +54,109 @@ function getMailMode(db = null) {
   return {
     smtpEnabled: Boolean(cfg.smtp.host && cfg.smtp.user && cfg.smtp.pass),
     imapEnabled: Boolean(cfg.imap.host && cfg.imap.user && cfg.imap.pass),
+    smtpHost: cfg.smtp.host,
+    smtpUser: cfg.smtp.user,
     helpdeskEmail: cfg.helpdeskEmail,
     helpdeskName: cfg.helpdeskName,
   };
 }
 
 let transporterCache = null;
+let transporterFingerprint = '';
 
-function getTransporter() {
-  const cfg = getConfig();
+function resetTransporterCache() {
+  transporterCache = null;
+  transporterFingerprint = '';
+}
+
+function getTransporter(db = null) {
+  const cfg = getConfig(db);
   if (!cfg.smtp.host || !cfg.smtp.user || !cfg.smtp.pass) return null;
-  if (!transporterCache) {
+  const fp = `${cfg.smtp.host}|${cfg.smtp.port}|${cfg.smtp.secure}|${cfg.smtp.user}|${cfg.smtp.pass.length}`;
+  if (!transporterCache || transporterFingerprint !== fp) {
     const nodemailer = require('nodemailer');
     transporterCache = nodemailer.createTransport({
       host: cfg.smtp.host,
       port: cfg.smtp.port,
       secure: cfg.smtp.secure,
+      requireTLS: !cfg.smtp.secure,
       auth: {
         user: cfg.smtp.user,
         pass: cfg.smtp.pass,
       },
+      tls: {
+        minVersion: 'TLSv1.2',
+      },
     });
+    transporterFingerprint = fp;
   }
   return transporterCache;
 }
 
+function escapeHtmlBasic(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function buildOutlookHtml(subject, body, helpdeskName) {
+  const formattedBody = escapeHtmlBasic(body).replace(/\n/g, '<br />');
+  return `<!DOCTYPE html>
+<html lang="cs">
+<head><meta charset="UTF-8" /></head>
+<body style="margin:0;padding:20px;background:#f4f6fa;font-family:'Segoe UI',Arial,sans-serif;color:#0f172a;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+    <div style="background:#0f2542;color:#ffffff;padding:16px 22px;">
+      <div style="font-size:15px;font-weight:700;">${escapeHtmlBasic(helpdeskName)}</div>
+      <div style="font-size:12px;color:#93c5fd;margin-top:2px;">${escapeHtmlBasic(subject)}</div>
+    </div>
+    <div style="padding:20px 22px;font-size:14px;line-height:1.65;color:#1e293b;">
+      ${formattedBody}
+    </div>
+    <div style="padding:12px 22px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11.5px;color:#64748b;">
+      Automatická zpráva ze školního Helpdesku (${escapeHtmlBasic(helpdeskName)}).
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
 /**
- * Odešle e-mail (přes SMTP pokud je nastaveno, jinak uloží v Demo režimu)
+ * Odešle e-mail (přes Outlook / SMTP pokud je nastaveno, jinak uloží v Demo režimu)
  * a zapíše ho do logu v databázi.
  */
-async function sendEmail(db, saveDb, { to, subject, body, ticketId }) {
+async function sendEmail(db, saveDb, { to, subject, body, html = null, ticketId = null, skipCopy = false }) {
   const cfg = getConfig(db);
-  const transporter = getTransporter();
+  const transporter = getTransporter(db);
   let status = 'Simulováno (Demo režim)';
+  let delivered = false;
+  let smtpError = null;
 
   if (transporter) {
     try {
       const safeName = String(cfg.helpdeskName || 'Helpdesk').replace(/["\r\n]/g, '').trim();
-      await transporter.sendMail({
-        from: `"${safeName}" <${cfg.smtp.user || cfg.helpdeskEmail}>`,
-        replyTo: cfg.helpdeskEmail,
+      const fromAddr = cfg.smtp.user || cfg.helpdeskEmail;
+      const mailOptions = {
+        from: `"${safeName}" <${fromAddr}>`,
+        replyTo: cfg.helpdeskEmail || fromAddr,
         to,
         subject,
         text: body,
-      });
-      status = 'Odesláno přes SMTP';
+        html: html || buildOutlookHtml(subject, body, cfg.helpdeskName),
+      };
+      if (
+        !skipCopy &&
+        cfg.outlookCopyEmail &&
+        cfg.outlookCopyEmail.toLowerCase() !== String(to || '').trim().toLowerCase()
+      ) {
+        mailOptions.bcc = cfg.outlookCopyEmail;
+      }
+      await transporter.sendMail(mailOptions);
+      status = 'Odesláno na Outlook (SMTP)';
+      delivered = true;
     } catch (err) {
+      smtpError = err.message;
       status = `Chyba SMTP (${err.message}) – uloženo lokálně`;
     }
   }
@@ -87,11 +165,13 @@ async function sendEmail(db, saveDb, { to, subject, body, ticketId }) {
     id: db.nextEmailId++,
     ticketId: ticketId || null,
     direction: 'outbound',
-    from: cfg.helpdeskEmail,
+    from: cfg.smtp.user || cfg.helpdeskEmail,
     to,
     subject,
     body,
     status,
+    delivered,
+    smtpError,
     createdAt: new Date().toISOString(),
   };
 
@@ -351,7 +431,7 @@ function stripHtmlTags(html) {
  * Volitelný IMAP poller pro čtení skutečné poštovní schránky (když jsou v .env vyplněny IMAP_*).
  */
 function startImapPoller(loadDb, saveDb) {
-  const cfg = getConfig();
+  const cfg = getConfig(loadDb());
   if (!cfg.imap.host || !cfg.imap.user || !cfg.imap.pass) {
     return null;
   }
@@ -413,7 +493,9 @@ function startImapPoller(loadDb, saveDb) {
 
 module.exports = {
   REPLY_DELIMITER,
+  getConfig,
   getMailMode,
+  resetTransporterCache,
   sendEmail,
   processInboundEmail,
   stripEmailQuote,

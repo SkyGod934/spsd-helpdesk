@@ -11,7 +11,101 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <!-- PŘIHLAŠOVACÍ BRÁNA (POUZE POVOLENÍ UČITELÉ NEBO ADMINISTRÁTOR) -->
+  <div class="auth-gate" id="authGate">
+    <div class="auth-gate-card">
+      <div class="auth-gate-brand">
+        <div class="brand-mark">
+          <img src="./logo-icon.png" alt="Logo SPŠ dopravní" class="brand-logo-img" />
+        </div>
+        <div>
+          <div class="auth-gate-title" id="gateBrandTitle">SPŠD Helpdesk</div>
+          <div class="auth-gate-sub" id="gateBrandSub">SPŠ dopravní Motol · Přístup jen pro učitele</div>
+        </div>
+      </div>
+
+      <div class="auth-mode-tabs">
+        <button type="button" class="auth-mode-tab active" data-auth-tab="teacher">Přihlášení pro učitele</button>
+        <button type="button" class="auth-mode-tab" data-auth-tab="admin">Administrátor</button>
+      </div>
+
+      <!-- TAB: UČITEL (OVĚŘENÍ E-MAILEM PŘES OUTLOOK) -->
+      <div class="auth-mode-panel active" id="authPanelTeacher">
+        <p class="auth-gate-desc">
+          Přístup je povolen <strong>pouze autorizovaným učitelům</strong>. Zadejte svůj povolený školní / Outlook e-mail a pošleme vám jednorázový 6místný ověřovací kód.
+        </p>
+
+        <form id="teacherRequestCodeForm">
+          <div class="field">
+            <label for="teacherLoginEmail">E-mail učitele (Outlook / SPŠD)</label>
+            <input
+              type="email"
+              id="teacherLoginEmail"
+              required
+              autocomplete="email"
+              placeholder="jmeno@mot.sps-dopravni.cz"
+            />
+          </div>
+          <button type="submit" class="btn-primary btn-lg" style="width:100%;" id="btnRequestTeacherCode">
+            Poslat ověřovací kód na Outlook
+          </button>
+        </form>
+
+        <form id="teacherVerifyCodeForm" class="hidden" style="margin-top:14px;">
+          <div class="auth-code-info" id="teacherCodeInfo"></div>
+          <div class="field">
+            <label for="teacherLoginCode">6místný ověřovací kód z Outlooku</label>
+            <input
+              type="text"
+              id="teacherLoginCode"
+              inputmode="numeric"
+              pattern="[0-9]{6}"
+              maxlength="6"
+              required
+              autocomplete="one-time-code"
+              placeholder="123456"
+              style="font-size:20px;letter-spacing:0.22em;text-align:center;font-weight:700;"
+            />
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-secondary" id="btnTeacherBackToEmail">Zpět</button>
+            <button type="submit" class="btn-primary btn-lg" style="flex:1;" id="btnVerifyTeacherCode">
+              Ověřit kód a přihlásit se
+            </button>
+          </div>
+        </form>
+
+        <div class="auth-gate-error hidden" id="teacherAuthError"></div>
+
+        <div class="demo-creds-hint" id="teacherMailHint">
+          Přihlásit se mohou pouze učitelé schválení administrátorem. Při aktivním Outlook SMTP přijde kód přímo do vaší schránky Outlook.
+        </div>
+      </div>
+
+      <!-- TAB: ADMINISTRÁTOR -->
+      <div class="auth-mode-panel" id="authPanelAdmin">
+        <p class="auth-gate-desc">
+          Přihlášení pro IT administrátory helpdesku (správa povolených učitelů, Outlook SMTP a tiketů).
+        </p>
+        <form id="gateAdminLoginForm">
+          <div class="field">
+            <label for="gateAdminUser">Uživatelské jméno nebo e-mail</label>
+            <input type="text" id="gateAdminUser" required autocomplete="username" placeholder="admin" />
+          </div>
+          <div class="field">
+            <label for="gateAdminPass">Heslo</label>
+            <input type="password" id="gateAdminPass" required autocomplete="current-password" placeholder="••••••••" />
+          </div>
+          <button type="submit" class="btn-primary btn-lg" style="width:100%;">Přihlásit se jako Administrátor</button>
+        </form>
+        <div class="demo-creds-hint">
+          Výchozí účet administrátora: <code>admin</code> · heslo <code>admin123</code>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell hidden" id="appShell">
     <!-- LEVÉ MENU -->
     <aside class="sidebar">
       <div class="brand">
@@ -273,14 +367,57 @@
           </div>
 
           <div class="admin-tabs" id="adminTabs">
-            <button type="button" class="admin-tab active" data-admin-tab="admins">Administrátoři</button>
+            <button type="button" class="admin-tab active" data-admin-tab="teachers">Povolení učitelé</button>
+            <button type="button" class="admin-tab" data-admin-tab="admins">Administrátoři</button>
             <button type="button" class="admin-tab" data-admin-tab="team">Zaměstnanci &amp; Tým</button>
             <button type="button" class="admin-tab" data-admin-tab="rules">Pravidla směrování</button>
-            <button type="button" class="admin-tab" data-admin-tab="settings">Nastavení školy</button>
+            <button type="button" class="admin-tab" data-admin-tab="settings">Škola &amp; Outlook</button>
+          </div>
+
+          <!-- TAB 0: POVOLENÍ UČITELÉ (WHITELIST) -->
+          <div class="admin-tab-panel active" id="admin-panel-teachers">
+            <div class="section-header-row">
+              <div>
+                <h2>Povolení učitelé (Přístup do Helpdesku)</h2>
+                <p class="section-desc">Do Helpdesku se mohou přihlásit <strong>pouze</strong> níže uvedené aktivní učitelské e-maily (po ověření kódem z Outlooku).</p>
+              </div>
+              <button class="btn-primary" id="btnToggleNewTeacher">+ Povolit dalšího učitele</button>
+            </div>
+
+            <form class="card add-category-form hidden" id="addTeacherForm">
+              <div class="form-row-2">
+                <div class="field">
+                  <label>Jméno učitele *</label>
+                  <input type="text" id="newTeacherName" required placeholder="např. Mgr. Jana Nováková" />
+                </div>
+                <div class="field">
+                  <label>Povolený e-mail (Outlook / SPŠD) *</label>
+                  <input type="email" id="newTeacherEmail" required placeholder="jmeno@mot.sps-dopravni.cz" />
+                </div>
+              </div>
+              <div class="form-actions" style="display:flex;gap:8px;">
+                <button type="submit" class="btn-primary">Přidat na seznam povolených</button>
+                <button type="button" class="btn-secondary" id="btnCancelNewTeacher">Zrušit</button>
+              </div>
+            </form>
+
+            <div class="card table-card">
+              <table class="rules-table">
+                <thead>
+                  <tr>
+                    <th>Jméno učitele</th>
+                    <th>Povolený e-mail</th>
+                    <th>Stav</th>
+                    <th>Akce</th>
+                  </tr>
+                </thead>
+                <tbody id="teachersTableBody"></tbody>
+              </table>
+            </div>
           </div>
 
           <!-- TAB 1: SPRÁVA ADMINISTRÁTORŮ -->
-          <div class="admin-tab-panel active" id="admin-panel-admins">
+          <div class="admin-tab-panel" id="admin-panel-admins">
             <div class="section-header-row">
               <div>
                 <h2>Administrátoři systému</h2>
@@ -416,25 +553,104 @@
             </div>
           </div>
 
-          <!-- TAB 4: NASTAVENÍ ŠKOLY -->
+          <!-- TAB 4: NASTAVENÍ ŠKOLY & OUTLOOK -->
           <div class="admin-tab-panel" id="admin-panel-settings">
-            <h2>Nastavení školy a Helpdesku</h2>
-            <p class="section-desc">Změny se okamžitě projeví v hlavičce webu i v odesílaných e-mailech.</p>
-            <form class="card form-card" id="settingsForm" style="max-width:620px;">
-              <div class="field">
-                <label for="setHelpdeskTitle">Název aplikace v menu</label>
-                <input type="text" id="setHelpdeskTitle" required />
+            <div class="settings-grid-2">
+              <div>
+                <h2>Nastavení školy a Helpdesku</h2>
+                <p class="section-desc">Změny se okamžitě projeví v hlavičce webu i v odesílaných e-mailech.</p>
+                <form class="card form-card" id="settingsForm">
+                  <div class="field">
+                    <label for="setHelpdeskTitle">Název aplikace v menu</label>
+                    <input type="text" id="setHelpdeskTitle" required />
+                  </div>
+                  <div class="field">
+                    <label for="setSchoolName">Název školy / pracoviště</label>
+                    <input type="text" id="setSchoolName" required />
+                  </div>
+                  <div class="field">
+                    <label for="setHelpdeskEmail">E-mailová adresa podpory</label>
+                    <input type="email" id="setHelpdeskEmail" required />
+                  </div>
+                  <button type="submit" class="btn-primary">Uložit nastavení školy</button>
+                </form>
               </div>
-              <div class="field">
-                <label for="setSchoolName">Název školy / pracoviště</label>
-                <input type="text" id="setSchoolName" required />
+
+              <div>
+                <h2>Přímé doručování na Outlook (SMTP &amp; IMAP)</h2>
+                <p class="section-desc">
+                  Nastavte školní Microsoft 365 nebo osobní Outlook.com účet, aby ověřovací kódy a oznámení o tiketech chodily přímo do Outlooku.
+                </p>
+                <form class="card form-card" id="outlookMailForm">
+                  <div class="quick-presets" style="margin-bottom:14px;">
+                    <span class="presets-label">Předvolba Outlook:</span>
+                    <button type="button" class="chip-btn" id="btnPresetM365">Školní Microsoft 365</button>
+                    <button type="button" class="chip-btn" id="btnPresetOutlookCom">Osobní Outlook.com</button>
+                  </div>
+
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="setSmtpHost">SMTP server (odesílání)</label>
+                      <input type="text" id="setSmtpHost" placeholder="smtp.office365.com" />
+                    </div>
+                    <div class="field">
+                      <label for="setSmtpPort">SMTP port</label>
+                      <input type="number" id="setSmtpPort" value="587" />
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="setSmtpUser">Outlook přihlašovací e-mail</label>
+                      <input type="email" id="setSmtpUser" placeholder="podpora@mot.sps-dopravni.cz" />
+                    </div>
+                    <div class="field">
+                      <label for="setSmtpPass">Heslo / Heslo aplikace (App Password)</label>
+                      <input type="password" id="setSmtpPass" autocomplete="new-password" placeholder="Ponechte prázdné pro zachování" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="setOutlookCopy">Kopie všech tiketových e-mailů (BCC na Outlook – volitelné)</label>
+                    <input type="email" id="setOutlookCopy" placeholder="např. Michalbtk@outlook.com" />
+                  </div>
+
+                  <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="setImapHost">IMAP server (příjem odpovědí – volitelné)</label>
+                      <input type="text" id="setImapHost" placeholder="outlook.office365.com" />
+                    </div>
+                    <div class="field">
+                      <label for="setImapPort">IMAP port</label>
+                      <input type="number" id="setImapPort" value="993" />
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="setImapUser">IMAP účet</label>
+                      <input type="email" id="setImapUser" placeholder="Stejný jako SMTP účet" />
+                    </div>
+                    <div class="field">
+                      <label for="setImapPass">IMAP heslo / Heslo aplikace</label>
+                      <input type="password" id="setImapPass" autocomplete="new-password" placeholder="Ponechte prázdné pro zachování" />
+                    </div>
+                  </div>
+
+                  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:6px;">
+                    <button type="submit" class="btn-primary">Uložit Outlook SMTP/IMAP</button>
+                    <span id="outlookPassStatus" style="font-size:12px;color:var(--text-muted);"></span>
+                  </div>
+                </form>
+
+                <form class="card form-card" id="testOutlookEmailForm" style="margin-top:14px;">
+                  <h4 style="font-size:14.5px;margin-bottom:8px;">Otestovat doručení na Outlook</h4>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <input type="email" id="testOutlookTarget" required placeholder="Bartu49220@mot.sps-dopravni.cz" value="Bartu49220@mot.sps-dopravni.cz" style="flex:1;min-width:220px;" />
+                    <button type="submit" class="btn-secondary">Poslat testovací e-mail</button>
+                  </div>
+                </form>
               </div>
-              <div class="field">
-                <label for="setHelpdeskEmail">E-mailová adresa podpory</label>
-                <input type="email" id="setHelpdeskEmail" required />
-              </div>
-              <button type="submit" class="btn-primary">Uložit nastavení</button>
-            </form>
+            </div>
           </div>
         </div>
       </section>

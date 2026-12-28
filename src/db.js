@@ -21,7 +21,40 @@ function createDefaultSettings() {
     schoolName: 'SPŠ dopravní Motol',
     helpdeskTitle: 'SPŠD Helpdesk',
     helpdeskEmail: process.env.HELPDESK_EMAIL || 'podpora@sps-dopravni.cz',
+    mail: {
+      smtpHost: process.env.SMTP_HOST || '',
+      smtpPort: Number(process.env.SMTP_PORT || 587),
+      smtpSecure: String(process.env.SMTP_SECURE || 'false') === 'true',
+      smtpUser: process.env.SMTP_USER || '',
+      smtpPass: process.env.SMTP_PASS || '',
+      imapHost: process.env.IMAP_HOST || '',
+      imapPort: Number(process.env.IMAP_PORT || 993),
+      imapSecure: String(process.env.IMAP_SECURE || 'true') !== 'false',
+      imapUser: process.env.IMAP_USER || '',
+      imapPass: process.env.IMAP_PASS || '',
+      imapPollSeconds: Number(process.env.IMAP_POLL_SECONDS || 30),
+      outlookCopyEmail: process.env.OUTLOOK_COPY_EMAIL || '',
+    },
   };
+}
+
+function createDefaultTeachers(nowIso) {
+  return [
+    {
+      id: 1,
+      name: 'Učitel SPŠD (Bartu49220)',
+      email: 'bartu49220@mot.sps-dopravni.cz',
+      active: true,
+      createdAt: nowIso,
+    },
+    {
+      id: 2,
+      name: 'Michal (Outlook)',
+      email: 'michalbtk@outlook.com',
+      active: true,
+      createdAt: nowIso,
+    },
+  ];
 }
 
 function createSeedData() {
@@ -35,8 +68,10 @@ function createSeedData() {
     nextCategoryId: 7,
     nextEmployeeId: 6,
     nextAdminId: 2,
+    nextTeacherId: 3,
     settings: createDefaultSettings(),
     admins: [createDefaultAdmin(h(1))],
+    teachers: createDefaultTeachers(h(1)),
     employees: [
       {
         id: 1,
@@ -204,6 +239,15 @@ function loadDb() {
     dbCache.settings = createDefaultSettings();
     migrated = true;
   }
+  if (!dbCache.settings.mail) {
+    dbCache.settings.mail = createDefaultSettings().mail;
+    migrated = true;
+  }
+  if (!Array.isArray(dbCache.teachers)) {
+    dbCache.teachers = createDefaultTeachers(new Date().toISOString());
+    dbCache.nextTeacherId = 3;
+    migrated = true;
+  }
 
   const ensureNextId = (prop, arr) => {
     const minNext = Math.max(...arr.map((item) => Number(item.id) || 0), 0) + 1;
@@ -213,6 +257,7 @@ function loadDb() {
     }
   };
   ensureNextId('nextAdminId', dbCache.admins);
+  ensureNextId('nextTeacherId', dbCache.teachers);
   ensureNextId('nextEmployeeId', dbCache.employees);
   ensureNextId('nextCategoryId', dbCache.categories);
   ensureNextId('nextTicketId', dbCache.tickets);
