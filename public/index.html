@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Helpdesk – SPŠ dopravní Motol</title>
+  <link rel="icon" type="image/png" href="./logo-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- LEVÉ MENU -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">
+          <img src="./logo-icon.png" alt="Logo SPŠ dopravní" class="brand-logo-img" />
+        </div>
+        <div>
+          <div class="brand-title" id="brandTitle">SPŠD Helpdesk</div>
+          <div class="brand-sub" id="brandSub">SPŠ dopravní Motol</div>
+        </div>
+      </div>
+
+      <button class="btn-cta-new" id="navBtnNewTicket" data-view="new-ticket">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+        Nový požadavek (Učitel)
+      </button>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="tickets">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+          <span>Tikety &amp; Chat</span>
+          <span class="nav-badge" id="badgeOpenCount">0</span>
+        </button>
+
+        <button class="nav-item" data-view="email">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
+          <span>E-mailová brána</span>
+          <span class="nav-badge muted" id="badgeEmailCount">0</span>
+        </button>
+
+        <button class="nav-item" data-view="routing">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+          <span>Administrace</span>
+          <span class="nav-badge muted" id="badgeAdminLock">Zamčeno</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="admin-auth-box" id="sidebarAdminBox"></div>
+        <div class="mail-status-card" id="sidebarMailStatus">
+          <div class="status-dot demo"></div>
+          <div>
+            <div class="mail-status-title" id="mailModeLabel">E-mail: Demo simulátor</div>
+            <div class="mail-status-sub" id="helpdeskEmailLabel">podpora@sps-dopravni.cz</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- HLAVNÍ OBSAH -->
+    <main class="main-area">
+      <!-- ==================== VIEW 1: TIKETY & CHAT ==================== -->
+      <section class="view active" id="view-tickets">
+        <div class="topbar">
+          <div>
+            <h1>Tikety &amp; Komunikace</h1>
+            <p class="subtitle">Automaticky přiřazené požadavky učitelů s živým chatem a synchronizací přes e-mail</p>
+          </div>
+          <div class="topbar-stats" id="topStats"></div>
+        </div>
+
+        <div class="tickets-workspace">
+          <!-- Levý panel: filtry + seznam tiketů -->
+          <div class="ticket-list-pane">
+            <div class="list-controls">
+              <div class="search-box">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                <input type="text" id="ticketSearch" placeholder="Hledat tiket, učitele, učebnu..." />
+              </div>
+              <div class="filter-row">
+                <select id="filterStatus" aria-label="Filtr podle stavu">
+                  <option value="all">Všechny stavy</option>
+                  <option value="open" selected>Jen otevřené</option>
+                  <option value="Nový">Nový</option>
+                  <option value="V řešení">V řešení</option>
+                  <option value="Čeká na učitele">Čeká na učitele</option>
+                  <option value="Vyřešeno">Vyřešeno</option>
+                </select>
+                <select id="filterAssignee" aria-label="Filtr podle řešitele">
+                  <option value="all">Všichni řešitelé</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="ticket-list" id="ticketList"></div>
+          </div>
+
+          <!-- Pravý panel: detail tiketu a chat -->
+          <div class="ticket-detail-pane" id="ticketDetailPane">
+            <div class="empty-state">
+              <p>Vyberte tiket vlevo pro zobrazení detailu a konverzace.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2: NOVÝ POŽADAVEK (UČITEL) ==================== -->
+      <section class="view" id="view-new-ticket">
+        <div class="topbar">
+          <div>
+            <h1>Nahlásit problém (Portál pro učitele)</h1>
+            <p class="subtitle">Popište závadu – systém sám rozpozná téma, přiřadí správného zaměstnance a pošle potvrzení na e-mail</p>
+          </div>
+        </div>
+
+        <div class="new-ticket-grid">
+          <form class="card form-card" id="newTicketForm">
+            <div class="quick-presets">
+              <span class="presets-label">Rychlé ukázky na vyzkoušení:</span>
+              <button type="button" class="chip-btn" data-preset="projektor">Projektor bez signálu</button>
+              <button type="button" class="chip-btn" data-preset="wifi">Výpadek Wi-Fi eduroam</button>
+              <button type="button" class="chip-btn" data-preset="bakalari">Heslo do Bakalářů</button>
+              <button type="button" class="chip-btn" data-preset="dilna">Závada světla v dílně</button>
+            </div>
+
+            <div class="form-row-2">
+              <div class="field">
+                <label for="fTeacherName">Jméno učitele *</label>
+                <input type="text" id="fTeacherName" required placeholder="např. Mgr. Petr Marek" />
+              </div>
+              <div class="field">
+                <label for="fTeacherEmail">Školní e-mail učitele *</label>
+                <input type="email" id="fTeacherEmail" required placeholder="jmeno.prijmeni@sps-dopravni.cz" />
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="field">
+                <label for="fRoom">Učebna / Pracoviště</label>
+                <input type="text" id="fRoom" placeholder="např. Motol – učebna M-112" />
+              </div>
+              <div class="field">
+                <label for="fPriority">Naléhavost (Priorita)</label>
+                <select id="fPriority">
+                  <option value="Nízká">Nízká (nebrání výuce)</option>
+                  <option value="Normální" selected>Normální</option>
+                  <option value="Vysoká">Vysoká (blokuje výuku)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="fCategory">Oblast problému</label>
+              <select id="fCategory">
+                <option value="auto" selected>Automaticky rozpoznat podle popisu (Doporučeno)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="fTitle">Stručný předmět problému *</label>
+              <input type="text" id="fTitle" required placeholder="např. Nefunguje zvuk u interaktivní tabule" />
+            </div>
+
+            <div class="field">
+              <label for="fDescription">Podrobný popis *</label>
+              <textarea id="fDescription" rows="5" required placeholder="Popište co nejblíže, co nefunguje, co jste zkoušeli a kdy se problém projevil..."></textarea>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn-primary btn-lg">
+                Odeslat požadavek a automaticky přiřadit
+              </button>
+            </div>
+          </form>
+
+          <!-- Pravý sloupec: živý náhled směrování -->
+          <div class="routing-preview-col">
+            <div class="card preview-card" id="routingPreviewCard">
+              <div class="preview-header">
+                <span class="spark-badge">Automatické směrování</span>
+                <h3>Náhled přiřazení v reálném čase</h3>
+              </div>
+              <p class="preview-hint">Jakmile začnete psát předmět nebo popis, systém živě ukáže, kterému zaměstnanci požadavek předá.</p>
+              <div id="routingPreviewBody" class="preview-body"></div>
+            </div>
+
+            <div class="card info-card">
+              <h4>Jak funguje komunikace přes e-mail?</h4>
+              <ul class="info-list">
+                <li>Po odeslání přijde učiteli e-mail s předmětem <code>[Tiket #číslo]</code>.</li>
+                <li>Přiřazený zaměstnanec dostane okamžité upozornění a může odepsat přímo z chatu v tiketu.</li>
+                <li>Každá odpověď řešitele odchází učiteli i na e-mail — a když učitel na e-mail odepíše, text se automaticky zapíše zpět do tohoto tiketu.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 3: E-MAILOVÁ BRÁNA ==================== -->
+      <section class="view" id="view-email">
+        <div class="topbar">
+          <div>
+            <h1>Obousměrná e-mailová brána</h1>
+            <p class="subtitle">Přehled všech odeslaných a přijatých e-mailů + simulátor odpovědí přes Outlook / e-mail</p>
+          </div>
+          <div class="topbar-actions">
+            <button class="btn-primary" id="btnOpenInboundModal">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 2L11 13"></path><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+              Simulovat nový e-mail od učitele
+            </button>
+          </div>
+        </div>
+
+        <div class="email-banner" id="emailModeBanner"></div>
+
+        <div class="email-workspace">
+          <div class="email-list-pane" id="emailListPane"></div>
+          <div class="email-detail-pane" id="emailDetailPane">
+            <div class="empty-state">
+              <p>Vyberte e-mail vlevo pro zobrazení obsahu nebo otestování e-mailové odpovědi.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 4: ADMINISTRACE (CHRÁNĚNO PŘIHLÁŠENÍM) ==================== -->
+      <section class="view" id="view-routing">
+        <!-- Zámek pro nepřihlášeného uživatele -->
+        <div id="adminLockedView" class="admin-lock-screen">
+          <div class="card admin-login-card">
+            <div class="lock-icon-badge" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+            </div>
+            <h2>Přihlášení administrátora</h2>
+            <p class="subtitle" style="margin-bottom:16px;">
+              Úpravy pravidel automatického směrování, přidávání zaměstnanců, správa dalších administrátorů a nastavení helpdesku vyžadují oprávnění administrátora.
+            </p>
+            <form id="inlineAdminLoginForm">
+              <div class="field">
+                <label for="inlineAdminUser">Uživatelské jméno nebo e-mail</label>
+                <input type="text" id="inlineAdminUser" required autocomplete="username" placeholder="admin" value="admin" />
+              </div>
+              <div class="field">
+                <label for="inlineAdminPass">Heslo</label>
+                <input type="password" id="inlineAdminPass" required autocomplete="current-password" placeholder="••••••••" />
+              </div>
+              <button type="submit" class="btn-primary btn-lg" style="width:100%;">Přihlásit se do Administrace</button>
+            </form>
+            <div class="demo-creds-hint">
+              Výchozí přihlášení pro vyzkoušení: uživatel <code>admin</code> · heslo <code>admin123</code><br />
+              Po přihlášení můžete přidat další administrátory a změnit hesla.
+            </div>
+          </div>
+        </div>
+
+        <!-- Odemčená administrace -->
+        <div id="adminUnlockedView" class="hidden">
+          <div class="topbar">
+            <div>
+              <h1>Administrace Helpdesku</h1>
+              <p class="subtitle">Správa administrátorů, řešitelského týmu, pravidel automatického směrování a nastavení školy</p>
+            </div>
+            <div class="topbar-actions" style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn-secondary" id="btnResetDemo">Vyčistit všechny tikety a e-maily</button>
+            </div>
+          </div>
+
+          <div class="admin-tabs" id="adminTabs">
+            <button type="button" class="admin-tab active" data-admin-tab="admins">Administrátoři</button>
+            <button type="button" class="admin-tab" data-admin-tab="team">Zaměstnanci &amp; Tým</button>
+            <button type="button" class="admin-tab" data-admin-tab="rules">Pravidla směrování</button>
+            <button type="button" class="admin-tab" data-admin-tab="settings">Nastavení školy</button>
+          </div>
+
+          <!-- TAB 1: SPRÁVA ADMINISTRÁTORŮ -->
+          <div class="admin-tab-panel active" id="admin-panel-admins">
+            <div class="section-header-row">
+              <div>
+                <h2>Administrátoři systému</h2>
+                <p class="section-desc">Přidejte kolegy nebo učitele, kteří mají právo upravovat celý helpdesk, zaměstnance a pravidla.</p>
+              </div>
+              <button class="btn-primary" id="btnToggleNewAdmin">+ Přidat administrátora</button>
+            </div>
+
+            <form class="card add-category-form hidden" id="addAdminForm">
+              <div class="form-row-2">
+                <div class="field">
+                  <label>Celé jméno *</label>
+                  <input type="text" id="newAdminName" required placeholder="např. Ing. Karel Správce" />
+                </div>
+                <div class="field">
+                  <label>Školní e-mail *</label>
+                  <input type="email" id="newAdminEmail" required placeholder="karel.spravce@sps-dopravni.cz" />
+                </div>
+              </div>
+              <div class="form-row-2">
+                <div class="field">
+                  <label>Přihlašovací jméno *</label>
+                  <input type="text" id="newAdminUsername" required placeholder="např. spravce" />
+                </div>
+                <div class="field">
+                  <label>Heslo (min. 4 znaky) *</label>
+                  <input type="password" id="newAdminPassword" required minlength="4" placeholder="Zadejte heslo" />
+                </div>
+              </div>
+              <div class="form-actions" style="display:flex;gap:8px;">
+                <button type="submit" class="btn-primary">Vytvořit administrátora</button>
+                <button type="button" class="btn-secondary" id="btnCancelNewAdmin">Zrušit</button>
+              </div>
+            </form>
+
+            <div class="card table-card">
+              <table class="rules-table">
+                <thead>
+                  <tr>
+                    <th>Jméno</th>
+                    <th>Přihlašovací jméno</th>
+                    <th>E-mail</th>
+                    <th>Akce</th>
+                  </tr>
+                </thead>
+                <tbody id="adminsTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 2: ZAMĚSTNANCI / ŘEŠITELÉ -->
+          <div class="admin-tab-panel" id="admin-panel-team">
+            <div class="section-header-row">
+              <div>
+                <h2>Řešitelský tým (Zaměstnanci)</h2>
+                <p class="section-desc">Přidávejte a upravujte zaměstnance nebo přepněte dovolenou (Mimo kancelář → automatický zástup).</p>
+              </div>
+              <button class="btn-primary" id="btnToggleNewEmployee">+ Přidat zaměstnance</button>
+            </div>
+
+            <form class="card add-category-form hidden" id="addEmployeeForm">
+              <div class="form-row-3">
+                <div class="field">
+                  <label>Celé jméno *</label>
+                  <input type="text" id="newEmpName" required placeholder="např. Ing. Pavel Malý" />
+                </div>
+                <div class="field">
+                  <label>Specializace / Role *</label>
+                  <input type="text" id="newEmpRole" required placeholder="např. Správce školních simulátorů" />
+                </div>
+                <div class="field">
+                  <label>Pracovní e-mail *</label>
+                  <input type="email" id="newEmpEmail" required placeholder="pavel.maly@sps-dopravni.cz" />
+                </div>
+              </div>
+              <div class="form-actions" style="display:flex;gap:8px;">
+                <button type="submit" class="btn-primary">Přidat zaměstnance</button>
+                <button type="button" class="btn-secondary" id="btnCancelNewEmployee">Zrušit</button>
+              </div>
+            </form>
+
+            <div class="team-grid" id="teamGrid"></div>
+          </div>
+
+          <!-- TAB 3: PRAVIDLA SMĚROVÁNÍ -->
+          <div class="admin-tab-panel" id="admin-panel-rules">
+            <div class="section-header-row">
+              <div>
+                <h2>Pravidla automatického přiřazování (Kategorie → Klíčová slova → Řešitel)</h2>
+                <p class="section-desc">Systém nerozlišuje háčky, čárky ani velká písmena. Klíčová slova oddělujte čárkou.</p>
+              </div>
+              <button class="btn-primary" id="btnToggleNewCategory">+ Přidat pravidlo</button>
+            </div>
+
+            <form class="card add-category-form hidden" id="addCategoryForm">
+              <div class="form-row-3">
+                <div class="field">
+                  <label>Název kategorie *</label>
+                  <input type="text" id="newCatName" required placeholder="např. Školní simulátory" />
+                </div>
+                <div class="field">
+                  <label>Hlavní řešitel *</label>
+                  <select id="newCatAssignee"></select>
+                </div>
+                <div class="field">
+                  <label>Záložní řešitel</label>
+                  <select id="newCatBackup"></select>
+                </div>
+              </div>
+              <div class="field">
+                <label>Klíčová slova (oddělená čárkou)</label>
+                <input type="text" id="newCatKeywords" placeholder="např. simulator, volant, tramvaj, autobus, trenazer" />
+              </div>
+              <div class="form-actions" style="display:flex;gap:8px;">
+                <button type="submit" class="btn-primary">Uložit nové pravidlo</button>
+                <button type="button" class="btn-secondary" id="btnCancelNewCategory">Zrušit</button>
+              </div>
+            </form>
+
+            <div class="card table-card">
+              <table class="rules-table">
+                <thead>
+                  <tr>
+                    <th>Kategorie</th>
+                    <th>Hlavní řešitel</th>
+                    <th>Záložní řešitel</th>
+                    <th>Klíčová slova</th>
+                    <th>Akce</th>
+                  </tr>
+                </thead>
+                <tbody id="rulesTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 4: NASTAVENÍ ŠKOLY -->
+          <div class="admin-tab-panel" id="admin-panel-settings">
+            <h2>Nastavení školy a Helpdesku</h2>
+            <p class="section-desc">Změny se okamžitě projeví v hlavičce webu i v odesílaných e-mailech.</p>
+            <form class="card form-card" id="settingsForm" style="max-width:620px;">
+              <div class="field">
+                <label for="setHelpdeskTitle">Název aplikace v menu</label>
+                <input type="text" id="setHelpdeskTitle" required />
+              </div>
+              <div class="field">
+                <label for="setSchoolName">Název školy / pracoviště</label>
+                <input type="text" id="setSchoolName" required />
+              </div>
+              <div class="field">
+                <label for="setHelpdeskEmail">E-mailová adresa podpory</label>
+                <input type="email" id="setHelpdeskEmail" required />
+              </div>
+              <button type="submit" class="btn-primary">Uložit nastavení</button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: SIMULACE PŘÍCHOZÍHO E-MAILU -->
+  <div class="modal-backdrop hidden" id="inboundModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Simulovat příchozí e-mail na <span id="modalTargetEmail">podpora@sps-dopravni.cz</span></h3>
+        <button class="btn-icon" id="btnCloseInboundModal" aria-label="Zavřít">&times;</button>
+      </div>
+      <form id="inboundEmailForm">
+        <div class="form-row-2">
+          <div class="field">
+            <label for="inFromName">Jméno odesílatele (učitel)</label>
+            <input type="text" id="inFromName" placeholder="např. Ing. Lukáš Král" required />
+          </div>
+          <div class="field">
+            <label for="inFromEmail">E-mail odesílatele</label>
+            <input type="email" id="inFromEmail" placeholder="ucitel@sps-dopravni.cz" required />
+          </div>
+        </div>
+        <div class="field">
+          <label for="inSubject">Předmět e-mailu</label>
+          <input type="text" id="inSubject" required placeholder="Bez [Tiket #...] vznikne nový tiket; s [Tiket #1] se připíše odpověď" />
+        </div>
+        <div class="field">
+          <label for="inBody">Text e-mailu</label>
+          <textarea id="inBody" rows="5" required placeholder="Napište zprávu jako z běžného e-mailu..."></textarea>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="btnCancelInbound">Zrušit</button>
+          <button type="submit" class="btn-primary">Odeslat e-mail do Helpdesku</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: PŘIHLÁŠENÍ ADMINISTRÁTORA -->
+  <div class="modal-backdrop hidden" id="adminLoginModal">
+    <div class="modal-card" style="max-width:420px;">
+      <div class="modal-header">
+        <h3>Přihlášení administrátora</h3>
+        <button class="btn-icon" id="btnCloseAdminModal" aria-label="Zavřít">&times;</button>
+      </div>
+      <form id="modalAdminLoginForm">
+        <div class="field">
+          <label for="modalAdminUser">Uživatelské jméno nebo e-mail</label>
+          <input type="text" id="modalAdminUser" required autocomplete="username" value="admin" />
+        </div>
+        <div class="field">
+          <label for="modalAdminPass">Heslo</label>
+          <input type="password" id="modalAdminPass" required autocomplete="current-password" placeholder="••••••••" />
+        </div>
+        <div class="demo-creds-hint" style="margin-bottom:14px;">
+          Výchozí účet: <code>admin</code> / heslo <code>admin123</code>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="btnCancelAdminModal">Zrušit</button>
+          <button type="submit" class="btn-primary">Přihlásit se</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ZMĚNA HESLA ADMINISTRÁTORA -->
+  <div class="modal-backdrop hidden" id="changePasswordModal">
+    <div class="modal-card" style="max-width:420px;">
+      <div class="modal-header">
+        <h3>Změnit heslo (<span id="changePassAdminName"></span>)</h3>
+        <button class="btn-icon" id="btnCloseChangePassModal" aria-label="Zavřít">&times;</button>
+      </div>
+      <form id="changePasswordForm">
+        <input type="hidden" id="changePassAdminId" />
+        <div class="field">
+          <label for="changePassInput">Nové heslo (min. 4 znaky)</label>
+          <input type="password" id="changePassInput" required minlength="4" autocomplete="new-password" placeholder="Zadejte nové heslo" />
+        </div>
+        <div class="field">
+          <label for="changePassConfirm">Potvrzení nového hesla</label>
+          <input type="password" id="changePassConfirm" required minlength="4" autocomplete="new-password" placeholder="Zopakujte nové heslo" />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="btnCancelChangePass">Zrušit</button>
+          <button type="submit" class="btn-primary">Uložit nové heslo</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFIKACE -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="./static-demo-api.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

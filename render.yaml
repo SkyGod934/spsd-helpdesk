@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: spsd-helpdesk
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HELPDESK_EMAIL
+        value: podpora@sps-dopravni.cz
+      - key: HELPDESK_NAME
+        value: Helpdesk SPŠ dopravní Motol
