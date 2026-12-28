@@ -35,6 +35,13 @@ function createDefaultSettings() {
       imapPollSeconds: Number(process.env.IMAP_POLL_SECONDS || 30),
       outlookCopyEmail: process.env.OUTLOOK_COPY_EMAIL || '',
     },
+    sla: {
+      highHours: 4,
+      normalHours: 24,
+      lowHours: 72,
+      reminderIntervalHours: 24,
+      autoReminderEnabled: true,
+    },
   };
 }
 
@@ -69,6 +76,7 @@ function createSeedData() {
     nextEmployeeId: 6,
     nextAdminId: 2,
     nextTeacherId: 3,
+    nextNotificationId: 1,
     settings: createDefaultSettings(),
     admins: [createDefaultAdmin(h(1))],
     teachers: createDefaultTeachers(h(1)),
@@ -186,6 +194,7 @@ function createSeedData() {
     tickets: [],
     messages: [],
     emails: [],
+    notifications: [],
   };
 }
 
@@ -235,12 +244,20 @@ function loadDb() {
     dbCache.emails = [];
     migrated = true;
   }
+  if (!Array.isArray(dbCache.notifications)) {
+    dbCache.notifications = [];
+    migrated = true;
+  }
   if (!dbCache.settings) {
     dbCache.settings = createDefaultSettings();
     migrated = true;
   }
   if (!dbCache.settings.mail) {
     dbCache.settings.mail = createDefaultSettings().mail;
+    migrated = true;
+  }
+  if (!dbCache.settings.sla) {
+    dbCache.settings.sla = createDefaultSettings().sla;
     migrated = true;
   }
   if (!Array.isArray(dbCache.teachers)) {
@@ -263,6 +280,7 @@ function loadDb() {
   ensureNextId('nextTicketId', dbCache.tickets);
   ensureNextId('nextMessageId', dbCache.messages);
   ensureNextId('nextEmailId', dbCache.emails);
+  ensureNextId('nextNotificationId', dbCache.notifications);
 
   if (migrated) saveDb();
 

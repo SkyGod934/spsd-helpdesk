@@ -33,8 +33,17 @@ const {
   resetTransporterCache,
   sendEmail,
   processInboundEmail,
+  findMatchingTicket,
   startImapPoller,
 } = require('./src/mailer');
+const {
+  getSlaSettings,
+  computeTicketOverview,
+  addNotification,
+  getVisibleNotifications,
+  formatDurationCzech,
+  checkUnclosedTicketsAndRemind,
+} = require('./src/notifications');
 
 const app = express();
 app.disable('x-powered-by');
@@ -66,15 +75,23 @@ app.get('/health', (req, res) => {
   res.json({ ok: true });
 });
 
-function enrichTicket(db, ticket) {
+function enrichTicket(db, ticket, { includeInternal = true } = {}) {
   const assignee = db.employees.find((e) => e.id === ticket.assigneeId) || null;
   const category = db.categories.find((c) => c.id === ticket.categoryId);
-  const messageCount = db.messages.filter((m) => m.ticketId === ticket.id).length;
+  const messageCount = db.messages.filter(
+    (m) => m.ticketId === ticket.id && (includeInternal || !m.isInternal)
+  ).length;
+  const overview = computeTicketOverview(db, ticket);
   return {
     ...ticket,
     categoryName: category ? category.name : ticket.categoryName,
     assignee,
     messageCount,
+    checklist: includeInternal && Array.isArray(ticket.checklist) ? ticket.checklist : [],
+    resolvedAt: ticket.resolvedAt || null,
+    lastReminderAt: ticket.lastReminderAt || null,
+    reminderCount: Number(ticket.reminderCount || 0),
+    overview,
   };
 }
 
@@ -286,7 +303,19 @@ app.get('/api/bootstrap', (req, res) => {
       mailConfig: null,
       tickets: [],
       emails: [],
-      stats: { total: 0, open: 0, newCount: 0, resolved: 0, emailsCount: 0 },
+      notifications: [],
+      unreadNotificationsCount: 0,
+      slaSettings: getSlaSettings(db),
+      stats: {
+        total: 0,
+        open: 0,
+        newCount: 0,
+        resolved: 0,
+        overdue: 0,
+        needsAttention: 0,
+        highPriority: 0,
+        emailsCount: 0,
+      },
     });
   }
 
@@ -298,7 +327,7 @@ app.get('/api/bootstrap', (req, res) => {
     : db.tickets.filter((t) => String(t.teacherEmail || '').toLowerCase() === teacherEmailLower);
 
   const tickets = visibleRawTickets
-    .map((t) => enrichTicket(db, t))
+    .map((t) => enrichTicket(db, t, { includeInternal: isAdmin }))
     .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
 
   const visibleTicketIds = new Set(tickets.map((t) => t.id));
@@ -311,11 +340,15 @@ app.get('/api/bootstrap', (req, res) => {
           String(em.from || '').toLowerCase() === teacherEmailLower
       );
 
+  const notifications = getVisibleNotifications(db, { isAdmin, teacherEmail: teacherEmailLower });
+  const unreadNotificationsCount = notifications.filter((n) => !n.read).length;
+
   res.json({
     authenticated: true,
     currentAdmin,
     currentTeacher,
     settings: publicSettings,
+    slaSettings: getSlaSettings(db),
     mailMode,
     employees: db.employees,
     categories: db.categories,
@@ -324,11 +357,16 @@ app.get('/api/bootstrap', (req, res) => {
     mailConfig: isAdmin ? sanitizeMailConfigForAdmin(db) : null,
     tickets,
     emails: visibleEmails,
+    notifications,
+    unreadNotificationsCount,
     stats: {
       total: tickets.length,
       open: tickets.filter((t) => t.status !== 'Vyřešeno').length,
       newCount: tickets.filter((t) => t.status === 'Nový').length,
       resolved: tickets.filter((t) => t.status === 'Vyřešeno').length,
+      overdue: tickets.filter((t) => t.overview?.isOverdue).length,
+      needsAttention: tickets.filter((t) => t.overview?.needsAttention).length,
+      highPriority: tickets.filter((t) => t.status !== 'Vyřešeno' && t.priority === 'Vysoká').length,
       emailsCount: visibleEmails.length,
     },
   });
@@ -357,12 +395,13 @@ app.get('/api/tickets/:id', requireTeacherOrAdmin, (req, res) => {
   ) {
     return res.status(403).json({ error: 'Nemáte oprávnění zobrazit cizí tiket.' });
   }
+  const isAdmin = Boolean(req.admin);
   const messages = db.messages
-    .filter((m) => m.ticketId === id)
+    .filter((m) => m.ticketId === id && (isAdmin || !m.isInternal))
     .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
 
   res.json({
-    ticket: enrichTicket(db, ticket),
+    ticket: enrichTicket(db, ticket, { includeInternal: isAdmin }),
     messages,
   });
 });
@@ -413,6 +452,10 @@ app.post('/api/tickets', requireTeacherOrAdmin, async (req, res) => {
       priority: ['Nízká', 'Normální', 'Vysoká'].includes(priority) ? priority : 'Normální',
       source: 'Web',
       routingReason: routing.reason,
+      checklist: [],
+      resolvedAt: null,
+      lastReminderAt: null,
+      reminderCount: 0,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -443,6 +486,16 @@ app.post('/api/tickets', requireTeacherOrAdmin, async (req, res) => {
       createdAt: nowIso,
     });
 
+    addNotification(db, null, {
+      type: 'new_ticket',
+      severity: ticket.priority === 'Vysoká' ? 'danger' : 'info',
+      title: `Nový tiket #${ticket.id} (${ticket.priority})`,
+      message: `${ticket.teacherName}: ${ticket.title} → přiřazeno: ${routing.assignee.name}`,
+      ticketId: ticket.id,
+      audience: 'all',
+      teacherEmail: ticket.teacherEmail,
+    });
+
     saveDb();
 
     await sendEmail(db, saveDb, {
@@ -455,8 +508,8 @@ app.post('/api/tickets', requireTeacherOrAdmin, async (req, res) => {
     if (routing.assignee && routing.assignee.email) {
       await sendEmail(db, saveDb, {
         to: routing.assignee.email,
-        subject: `[Nový tiket #${ticket.id}] ${ticket.title}`,
-        body: `Dobrý den,\nbyl vám automaticky přiřazen nový tiket #${ticket.id}.\n\nZadavatel: ${ticket.teacherName} (${ticket.teacherEmail})\nUčebna / místo: ${ticket.room}\nPriorita: ${ticket.priority}\nDůvod přiřazení: ${routing.reason}\n\nPopis:\n${ticket.description}`,
+        subject: `[Tiket #${ticket.id}] ${ticket.title}`,
+        body: `${REPLY_DELIMITER}\n\nDobrý den,\nbyl vám automaticky přiřazen nový tiket #${ticket.id}.\n\nZadavatel: ${ticket.teacherName} (${ticket.teacherEmail})\nUčebna / místo: ${ticket.room}\nPriorita: ${ticket.priority}\nDůvod přiřazení: ${routing.reason}\n\nPopis:\n${ticket.description}\n\nMůžete odpovědět přímo na tento e-mail (nad čáru nahoře) – vaše odpověď se automaticky zapíše do tiketu #${ticket.id} a odešle se učiteli.`,
         ticketId: ticket.id,
       });
     }
@@ -486,7 +539,7 @@ app.post('/api/tickets/:id/messages', requireTeacherOrAdmin, async (req, res) =>
       return res.status(403).json({ error: 'Nemáte oprávnění psát do cizího tiketu.' });
     }
 
-    const { body, authorType = 'staff', sendEmailCopy = true } = req.body || {};
+    const { body, authorType = 'staff', sendEmailCopy = true, isInternal = false } = req.body || {};
     if (!body || !String(body).trim()) {
       return res.status(400).json({ error: 'Text zprávy nemůže být prázdný.' });
     }
@@ -501,6 +554,7 @@ app.post('/api/tickets/:id/messages', requireTeacherOrAdmin, async (req, res) =>
       email: getMailMode(db).helpdeskEmail,
     };
     const isStaff = effectiveAuthorType === 'staff';
+    const internalNote = Boolean(req.admin && isStaff && isInternal);
 
     const message = {
       id: db.nextMessageId++,
@@ -508,43 +562,59 @@ app.post('/api/tickets/:id/messages', requireTeacherOrAdmin, async (req, res) =>
       authorName: isStaff ? assignee.name : ticket.teacherName,
       authorEmail: isStaff ? assignee.email : ticket.teacherEmail,
       authorType: isStaff ? 'staff' : 'teacher',
-      channel: 'Web',
+      channel: internalNote ? 'Interní' : 'Web',
       body: String(body).trim(),
-      sentToEmail: isStaff && Boolean(sendEmailCopy),
+      isInternal: internalNote,
+      sentToEmail: !internalNote && isStaff && Boolean(sendEmailCopy),
       createdAt: nowIso,
     };
 
     db.messages.push(message);
     ticket.updatedAt = nowIso;
 
-    if (isStaff && ticket.status === 'Nový') {
-      ticket.status = 'V řešení';
-    } else if (!isStaff && (ticket.status === 'Čeká na učitele' || ticket.status === 'Vyřešeno')) {
-      ticket.status = 'V řešení';
+    if (!internalNote) {
+      if (isStaff && ticket.status === 'Nový') {
+        ticket.status = 'V řešení';
+      } else if (!isStaff && (ticket.status === 'Čeká na učitele' || ticket.status === 'Vyřešeno')) {
+        ticket.status = 'V řešení';
+        ticket.resolvedAt = null;
+      }
+
+      addNotification(db, null, {
+        type: 'reply',
+        severity: isStaff ? 'info' : 'warning',
+        title: isStaff
+          ? `Řešitel odpověděl v tiketu #${ticket.id}`
+          : `Nová zpráva učitele v tiketu #${ticket.id}`,
+        message: `${message.authorName}: ${message.body.slice(0, 120)}${message.body.length > 120 ? '…' : ''}`,
+        ticketId: ticket.id,
+        audience: 'all',
+        teacherEmail: ticket.teacherEmail,
+      });
     }
 
     saveDb();
 
     let emailRecord = null;
-    if (isStaff && sendEmailCopy) {
+    if (!internalNote && isStaff && sendEmailCopy) {
       emailRecord = await sendEmail(db, saveDb, {
         to: ticket.teacherEmail,
         subject: `Re: [Tiket #${ticket.id}] ${ticket.title}`,
         body: `${REPLY_DELIMITER}\n\nDobrý den,\nřešitel ${assignee.name} přidal odpověď k vašemu tiketu #${ticket.id}:\n\n„${message.body}“\n\nAktuální stav tiketu: ${ticket.status}\nPro odpověď stačí odepsat na tento e-mail (nad čáru nahoře).`,
         ticketId: ticket.id,
       });
-    } else if (!isStaff && assignee) {
+    } else if (!internalNote && !isStaff && assignee && assignee.email) {
       emailRecord = await sendEmail(db, saveDb, {
         to: assignee.email,
-        subject: `[Nová zpráva v tiketu #${ticket.id}] ${ticket.title}`,
-        body: `Učitel ${ticket.teacherName} napsal novou zprávu do tiketu #${ticket.id}:\n\n„${message.body}“`,
+        subject: `Re: [Tiket #${ticket.id}] ${ticket.title}`,
+        body: `${REPLY_DELIMITER}\n\nDobrý den,\nučitel ${ticket.teacherName} napsal novou zprávu do tiketu #${ticket.id}:\n\n„${message.body}“\n\nMůžete odpovědět přímo na tento e-mail (nad čáru nahoře) – vaše odpověď se zapíše do tiketu #${ticket.id} a přepošle se učiteli.`,
         ticketId: ticket.id,
       });
     }
 
     res.status(201).json({
       message,
-      ticket: enrichTicket(db, ticket),
+      ticket: enrichTicket(db, ticket, { includeInternal: Boolean(req.admin) }),
       email: emailRecord,
     });
   } catch (err) {
@@ -562,12 +632,15 @@ app.patch('/api/tickets/:id', requireAdmin, async (req, res) => {
       return res.status(404).json({ error: 'Tiket nebyl nalezen.' });
     }
 
-    const { status, priority, assigneeId } = req.body || {};
+    const { status, priority, assigneeId, checklist } = req.body || {};
     if (status !== undefined && !VALID_STATUSES.includes(status)) {
       return res.status(400).json({ error: 'Neplatný stav tiketu.' });
     }
     if (priority !== undefined && !VALID_PRIORITIES.includes(priority)) {
       return res.status(400).json({ error: 'Neplatná priorita tiketu.' });
+    }
+    if (checklist !== undefined && !Array.isArray(checklist)) {
+      return res.status(400).json({ error: 'Neplatný formát kontrolního seznamu.' });
     }
 
     let newAssignee = null;
@@ -582,6 +655,7 @@ app.patch('/api/tickets/:id', requireAdmin, async (req, res) => {
     const changes = [];
     let resolvedNow = false;
     let reassignedTo = null;
+    let checklistChanged = false;
 
     if (status && status !== ticket.status) {
       const oldStatus = ticket.status;
@@ -589,6 +663,9 @@ app.patch('/api/tickets/:id', requireAdmin, async (req, res) => {
       changes.push(`stav změněn z „${oldStatus}“ na „${status}“`);
       if (status === 'Vyřešeno') {
         resolvedNow = true;
+        ticket.resolvedAt = nowIso;
+      } else if (oldStatus === 'Vyřešeno') {
+        ticket.resolvedAt = null;
       }
     }
 
@@ -601,6 +678,17 @@ app.patch('/api/tickets/:id', requireAdmin, async (req, res) => {
       ticket.assigneeId = newAssignee.id;
       changes.push(`řešitel ručně přepnut na ${newAssignee.name}`);
       reassignedTo = newAssignee;
+    }
+
+    if (checklist !== undefined) {
+      ticket.checklist = checklist
+        .map((item, idx) => ({
+          id: String(item?.id || `step-${Date.now()}-${idx}`),
+          text: String(item?.text || '').trim().slice(0, 200),
+          done: Boolean(item?.done),
+        }))
+        .filter((item) => item.text.length > 0);
+      checklistChanged = true;
     }
 
     if (changes.length > 0) {
@@ -616,6 +704,20 @@ app.patch('/api/tickets/:id', requireAdmin, async (req, res) => {
         sentToEmail: false,
         createdAt: nowIso,
       });
+      addNotification(db, null, {
+        type: resolvedNow ? 'status' : reassignedTo ? 'assigned' : 'status',
+        severity: resolvedNow ? 'success' : 'info',
+        title: resolvedNow
+          ? `Tiket #${ticket.id} byl vyřešen`
+          : `Aktualizace tiketu #${ticket.id}`,
+        message: `${ticket.title} – ${changes.join(', ')}.`,
+        ticketId: ticket.id,
+        audience: 'all',
+        teacherEmail: ticket.teacherEmail,
+      });
+      saveDb();
+    } else if (checklistChanged) {
+      ticket.updatedAt = nowIso;
       saveDb();
     }
 
@@ -631,8 +733,8 @@ app.patch('/api/tickets/:id', requireAdmin, async (req, res) => {
     if (reassignedTo && reassignedTo.email) {
       await sendEmail(db, saveDb, {
         to: reassignedTo.email,
-        subject: `[Přiřazen tiket #${ticket.id}] ${ticket.title}`,
-        body: `Dobrý den,\nbyl vám předán tiket #${ticket.id} od ${ticket.teacherName} (${ticket.teacherEmail}).\nUčebna / místo: ${ticket.room}\nStav: ${ticket.status} · Priorita: ${ticket.priority}\n\nOtevřete prosím webový Helpdesk pro zobrazení konverzace.`,
+        subject: `[Tiket #${ticket.id}] ${ticket.title}`,
+        body: `${REPLY_DELIMITER}\n\nDobrý den,\nbyl vám předán tiket #${ticket.id} od ${ticket.teacherName} (${ticket.teacherEmail}).\nUčebna / místo: ${ticket.room}\nStav: ${ticket.status} · Priorita: ${ticket.priority}\n\nMůžete odpovědět přímo na tento e-mail (nad čáru nahoře) nebo v Helpdesku – vaše odpověď se zapíše do tiketu #${ticket.id} a odešle se učiteli.`,
         ticketId: ticket.id,
       });
     }
@@ -642,6 +744,159 @@ app.patch('/api/tickets/:id', requireAdmin, async (req, res) => {
     console.error('Chyba při aktualizaci tiketu:', err);
     res.status(500).json({ error: 'Nepodařilo se aktualizovat tiket.' });
   }
+});
+
+// Ruční upomínka (připomínka neuzavřeného tiketu) – Admin i Učitel (u vlastního tiketu)
+app.post('/api/tickets/:id/remind', requireTeacherOrAdmin, async (req, res) => {
+  try {
+    const db = loadDb();
+    const id = Number(req.params.id);
+    const ticket = db.tickets.find((t) => t.id === id);
+    if (!ticket) {
+      return res.status(404).json({ error: 'Tiket nebyl nalezen.' });
+    }
+    if (
+      !req.admin &&
+      String(ticket.teacherEmail || '').toLowerCase() !== String(req.teacher.email || '').toLowerCase()
+    ) {
+      return res.status(403).json({ error: 'Nemáte oprávnění poslat upomínku k cizímu tiketu.' });
+    }
+    if (ticket.status === 'Vyřešeno') {
+      return res.status(400).json({ error: 'Tiket už je vyřešený a uzavřený.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const overview = computeTicketOverview(db, ticket);
+    const assignee = db.employees.find((e) => e.id === ticket.assigneeId) || null;
+    const isAdminAction = Boolean(req.admin);
+    const targetTeacher = isAdminAction && ticket.status === 'Čeká na učitele';
+    const actorName = isAdminAction ? req.admin.name : req.teacher.name;
+    const ageStr = formatDurationCzech(overview.ageMinutes);
+
+    ticket.lastReminderAt = nowIso;
+    ticket.reminderCount = Number(ticket.reminderCount || 0) + 1;
+    ticket.updatedAt = nowIso;
+
+    const noteText = targetTeacher
+      ? `Odeslána upomínka učiteli (${ticket.teacherName}) – tiket #${ticket.id} stále není uzavřen (čeká na doplnění od učitele, otevřený ${ageStr}).`
+      : `Odeslána upomínka k neuzavřenému tiketu #${ticket.id} pro řešitele ${assignee ? assignee.name : 'podporu'} (vyžádal: ${actorName}, otevřený ${ageStr}).`;
+
+    db.messages.push({
+      id: db.nextMessageId++,
+      ticketId: ticket.id,
+      authorName: 'Systém',
+      authorEmail: getMailMode(db).helpdeskEmail,
+      authorType: 'system',
+      channel: 'Systém',
+      body: noteText,
+      sentToEmail: false,
+      createdAt: nowIso,
+    });
+
+    addNotification(db, null, {
+      type: 'nudge',
+      severity: 'warning',
+      title: `Upomínka: neuzavřený tiket #${ticket.id}`,
+      message: noteText,
+      ticketId: ticket.id,
+      audience: 'all',
+      teacherEmail: ticket.teacherEmail,
+    });
+
+    saveDb();
+
+    let emailRecord = null;
+    if (targetTeacher && ticket.teacherEmail) {
+      emailRecord = await sendEmail(db, saveDb, {
+        to: ticket.teacherEmail,
+        subject: `[Připomínka – Neuzavřený tiket #${ticket.id}] ${ticket.title}`,
+        body: `${REPLY_DELIMITER}\n\nDobrý den, ${ticket.teacherName},\n\nváš tiket #${ticket.id} („${ticket.title}“) stále není uzavřen a čeká na vaše doplnění nebo potvrzení.\n\nOtevřený již: ${ageStr}\nŘešitel: ${assignee ? assignee.name : 'IT podpora'}\n\nStačí odpovědět na tento e-mail (nad čáru nahoře) a tiket posuneme k vyřešení.`,
+        ticketId: ticket.id,
+      });
+    } else if (assignee && assignee.email) {
+      emailRecord = await sendEmail(db, saveDb, {
+        to: assignee.email,
+        subject: `[Upomínka – Neuzavřený tiket #${ticket.id}] ${ticket.title}`,
+        body: `${REPLY_DELIMITER}\n\nDobrý den, ${assignee.name},\n\n${actorName} posílá připomínku k neuzavřenému tiketu #${ticket.id} („${ticket.title}“).\n\nStav: ${ticket.status} · Priorita: ${ticket.priority}\nOtevřený již: ${ageStr}\nZadavatel: ${ticket.teacherName} (${ticket.teacherEmail})\nUčebna / místo: ${ticket.room}\n\nProsíme o reakci v Helpdesku nebo přímou odpovědí na tento e-mail.`,
+        ticketId: ticket.id,
+      });
+    }
+
+    res.json({
+      ok: true,
+      ticket: enrichTicket(db, ticket, { includeInternal: isAdminAction }),
+      email: emailRecord,
+      target: targetTeacher ? 'teacher' : 'assignee',
+    });
+  } catch (err) {
+    console.error('Chyba při odesílání upomínky:', err);
+    res.status(500).json({ error: 'Nepodařilo se odeslat upomínku.' });
+  }
+});
+
+// Oznámení: označit jako přečtené
+app.post('/api/notifications/read', requireTeacherOrAdmin, (req, res) => {
+  const db = loadDb();
+  const isAdmin = Boolean(req.admin);
+  const teacherEmailLower = req.teacher ? req.teacher.email.toLowerCase() : '';
+  const { id = null, all = false } = req.body || {};
+
+  let changed = false;
+  (db.notifications || []).forEach((n) => {
+    const visible = isAdmin
+      ? n.audience === 'all' || n.audience === 'admin'
+      : n.audience !== 'admin' && n.teacherEmail === teacherEmailLower;
+    if (!visible) return;
+    if (all || Number(n.id) === Number(id)) {
+      if (isAdmin && !n.readByAdmin) {
+        n.readByAdmin = true;
+        changed = true;
+      } else if (!isAdmin && !n.readByTeacher) {
+        n.readByTeacher = true;
+        changed = true;
+      }
+    }
+  });
+  if (changed) saveDb();
+
+  const notifications = getVisibleNotifications(db, { isAdmin, teacherEmail: teacherEmailLower });
+  res.json({
+    ok: true,
+    unreadNotificationsCount: notifications.filter((n) => !n.read).length,
+  });
+});
+
+// Kontrola neuzavřených tiketů a odeslání připomínek (Admin)
+app.post('/api/notifications/check-unclosed', requireAdmin, async (req, res) => {
+  try {
+    const db = loadDb();
+    const force = Boolean(req.body?.force);
+    const result = await checkUnclosedTicketsAndRemind(db, saveDb, sendEmail, { force });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error('Chyba při kontrole neuzavřených tiketů:', err);
+    res.status(500).json({ error: 'Nepodařilo se zkontrolovat neuzavřené tikety.' });
+  }
+});
+
+// Nastavení SLA limitů a automatických připomínek (Admin)
+app.patch('/api/settings/sla', requireAdmin, (req, res) => {
+  const db = loadDb();
+  if (!db.settings.sla) db.settings.sla = getSlaSettings(db);
+  const { highHours, normalHours, lowHours, reminderIntervalHours, autoReminderEnabled } = req.body || {};
+
+  if (highHours !== undefined) db.settings.sla.highHours = Math.max(1, Math.min(720, Number(highHours) || 4));
+  if (normalHours !== undefined) db.settings.sla.normalHours = Math.max(1, Math.min(720, Number(normalHours) || 24));
+  if (lowHours !== undefined) db.settings.sla.lowHours = Math.max(1, Math.min(720, Number(lowHours) || 72));
+  if (reminderIntervalHours !== undefined) {
+    db.settings.sla.reminderIntervalHours = Math.max(1, Math.min(720, Number(reminderIntervalHours) || 24));
+  }
+  if (typeof autoReminderEnabled === 'boolean') {
+    db.settings.sla.autoReminderEnabled = autoReminderEnabled;
+  }
+
+  saveDb();
+  res.json({ slaSettings: getSlaSettings(db) });
 });
 
 // Smazání tiketu – pouze Admin
@@ -656,6 +911,7 @@ app.delete('/api/tickets/:id', requireAdmin, (req, res) => {
   db.emails.forEach((em) => {
     if (em.ticketId === id) em.ticketId = null;
   });
+  db.notifications = (db.notifications || []).filter((n) => n.ticketId !== id);
   saveDb();
   res.json({ ok: true });
 });
@@ -666,7 +922,7 @@ app.delete('/api/tickets/:id', requireAdmin, (req, res) => {
 app.post('/api/emails/simulate-inbound', requireTeacherOrAdmin, async (req, res) => {
   try {
     const db = loadDb();
-    const { fromEmail, fromName, subject, body } = req.body || {};
+    const { fromEmail, fromName, subject, body, inReplyTo = null, references = [] } = req.body || {};
     const effectiveFromEmail = !req.admin && req.teacher ? req.teacher.email : fromEmail;
     const effectiveFromName =
       !req.admin && req.teacher ? String(fromName || req.teacher.name || '').trim() : fromName;
@@ -676,11 +932,28 @@ app.post('/api/emails/simulate-inbound', requireTeacherOrAdmin, async (req, res)
     if (!isValidEmail(effectiveFromEmail)) {
       return res.status(400).json({ error: 'Zadejte prosím platnou e-mailovou adresu odesílatele.' });
     }
+    if (!req.admin && req.teacher) {
+      const targetTicket = findMatchingTicket(db, {
+        subject,
+        fromEmail: effectiveFromEmail,
+        inReplyTo,
+        references,
+      });
+      if (
+        targetTicket &&
+        String(targetTicket.teacherEmail || '').trim().toLowerCase() !==
+          String(req.teacher.email || '').trim().toLowerCase()
+      ) {
+        return res.status(403).json({ error: 'Nemáte oprávnění odpovídat do cizího tiketu.' });
+      }
+    }
     const result = await processInboundEmail(db, saveDb, {
       fromEmail: effectiveFromEmail,
       fromName: effectiveFromName,
       subject,
       body,
+      inReplyTo,
+      references,
     });
     res.json(result);
   } catch (err) {
@@ -1114,9 +1387,11 @@ app.post('/api/reset-demo', requireAdmin, (req, res) => {
   db.tickets = [];
   db.messages = [];
   db.emails = [];
+  db.notifications = [];
   db.nextTicketId = 1;
   db.nextMessageId = 1;
   db.nextEmailId = 1;
+  db.nextNotificationId = 1;
   saveDb();
   res.json({ ok: true });
 });
@@ -1140,6 +1415,7 @@ app.get('*', (req, res) => {
 });
 
 let imapTimer = null;
+let slaTimer = null;
 const server = app.listen(PORT, HOST, () => {
   const db = loadDb();
   const mode = getMailMode(db);
@@ -1149,10 +1425,17 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`  Výchozí Admin: uživatel "admin" / heslo "admin123"`);
   console.log(`=============================================================\n`);
   imapTimer = startImapPoller(loadDb, saveDb);
+  // Automatická kontrola neuzavřených tiketů každých 5 minut
+  slaTimer = setInterval(() => {
+    checkUnclosedTicketsAndRemind(loadDb(), saveDb, sendEmail).catch((err) => {
+      console.error('[SLA] Chyba kontroly neuzavřených tiketů:', err.message);
+    });
+  }, 5 * 60 * 1000);
 });
 
 function shutdown() {
   if (imapTimer) clearInterval(imapTimer);
+  if (slaTimer) clearInterval(slaTimer);
   server.close(() => process.exit(0));
 }
 process.on('SIGINT', shutdown);

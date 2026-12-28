@@ -1,5 +1,25 @@
 const TOKEN_KEY = 'spsd_helpdesk_admin_token';
 const TEACHER_TOKEN_KEY = 'spsd_helpdesk_teacher_token';
+const NOTIF_SOUND_KEY = 'spsd_helpdesk_notif_sound';
+
+const QUICK_REPLIES = [
+  {
+    label: 'Jdu se podívat',
+    text: 'Dobrý den, děkuji za nahlášení. Právě se na problém podívám a ozvu se s řešením.',
+  },
+  {
+    label: 'Prosím o doplnění',
+    text: 'Dobrý den, můžete prosím upřesnit číslo učebny/zařízení nebo kdy přesně se chyba projevuje?',
+  },
+  {
+    label: 'Zkuste restart',
+    text: 'Dobrý den, zkuste prosím zařízení kompletně restartovat a dejte vědět, zda problém přetrvává.',
+  },
+  {
+    label: 'Vyřešeno – potvrďte',
+    text: 'Dobrý den, závada by měla být opravena. Můžete prosím vyzkoušet a potvrdit, že vše funguje?',
+  },
+];
 
 const state = {
   adminToken: localStorage.getItem(TOKEN_KEY) || '',
@@ -9,6 +29,7 @@ const state = {
   currentTeacher: null,
   pendingTeacherEmail: '',
   settings: null,
+  slaSettings: null,
   mailMode: null,
   mailConfig: null,
   employees: [],
@@ -17,11 +38,16 @@ const state = {
   teachers: [],
   tickets: [],
   emails: [],
+  notifications: [],
+  unreadNotificationsCount: 0,
+  lastKnownNotifId: null,
+  soundEnabled: localStorage.getItem(NOTIF_SOUND_KEY) !== 'false',
   stats: {},
   selectedTicketId: null,
   selectedTicketMessages: [],
   selectedEmailId: null,
   composerRole: 'staff',
+  isInternalNote: false,
   activeView: 'tickets',
   activeAdminTab: 'teachers',
 };
@@ -115,6 +141,215 @@ function formatDateTime(iso) {
   });
 }
 
+function formatDurationCs(minutes) {
+  const m = Math.max(0, Math.round(Number(minutes) || 0));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  if (h < 24) return remM > 0 ? `${h} h ${remM} min` : `${h} h`;
+  const d = Math.floor(h / 24);
+  const remH = h % 24;
+  return remH > 0 ? `${d} d ${remH} h` : `${d} d`;
+}
+
+function formatRelativeTime(iso) {
+  if (!iso) return '';
+  const diffMin = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (diffMin < 1) return 'právě teď';
+  if (diffMin < 60) return `před ${diffMin} min`;
+  const h = Math.floor(diffMin / 60);
+  if (h < 24) return `před ${h} h`;
+  const d = Math.floor(h / 24);
+  return `před ${d} d`;
+}
+
+function playNotifSound() {
+  if (!state.soundEnabled) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(660, ctx.currentTime + 0.14);
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.19);
+  } catch (_) {}
+}
+
+function sendBrowserNotification(title, body, ticketId = null) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(title, { body, icon: './logo-icon.png' });
+    n.onclick = () => {
+      window.focus();
+      if (ticketId) {
+        state.selectedTicketId = ticketId;
+        switchView('tickets');
+        renderTicketList();
+        loadTicketDetail(ticketId);
+      }
+      n.close();
+    };
+  } catch (_) {}
+}
+
+function openNotifDrawer() {
+  document.getElementById('notifDrawerBackdrop').classList.remove('hidden');
+  renderNotificationsDrawer();
+}
+
+function closeNotifDrawer() {
+  document.getElementById('notifDrawerBackdrop').classList.add('hidden');
+}
+
+function updateNotificationBadge() {
+  const badge = document.getElementById('badgeNotifCount');
+  if (!badge) return;
+  const unread = Number(state.unreadNotificationsCount || 0);
+  const overdue = Number(state.stats?.overdue || 0);
+  badge.textContent = unread;
+  if (unread > 0 || overdue > 0) {
+    badge.className = 'nav-badge alert';
+  } else {
+    badge.className = 'nav-badge muted';
+  }
+
+  const baseTitle = state.settings
+    ? `${state.settings.helpdeskTitle} – ${state.settings.schoolName}`
+    : 'SPŠD Helpdesk';
+  document.title = unread > 0 ? `(${unread}) ${baseTitle}` : baseTitle;
+}
+
+function renderNotificationsDrawer() {
+  const listEl = document.getElementById('notifList');
+  const subEl = document.getElementById('notifDrawerSub');
+  const bannerEl = document.getElementById('notifUnclosedBanner');
+  const btnBrowser = document.getElementById('btnEnableBrowserNotif');
+  const chkSound = document.getElementById('chkNotifSound');
+  if (!listEl) return;
+
+  if (chkSound) chkSound.checked = state.soundEnabled;
+  if (btnBrowser) {
+    if (!('Notification' in window)) {
+      btnBrowser.textContent = 'Desktop oznámení nepodporováno';
+      btnBrowser.disabled = true;
+    } else if (Notification.permission === 'granted') {
+      btnBrowser.textContent = '✓ Desktop oznámení zapnuta';
+    } else if (Notification.permission === 'denied') {
+      btnBrowser.textContent = 'Desktop oznámení blokována';
+    } else {
+      btnBrowser.textContent = '🔔 Zapnout desktop oznámení';
+    }
+  }
+
+  const unread = state.unreadNotificationsCount || 0;
+  if (subEl) {
+    subEl.textContent = unread > 0 ? `${unread} nepřečtených oznámení` : 'Všechna oznámení jsou přečtená';
+  }
+
+  const overdueCount = Number(state.stats?.overdue || 0);
+  const openCount = Number(state.stats?.open || 0);
+  if (bannerEl) {
+    if (overdueCount > 0) {
+      bannerEl.classList.remove('hidden');
+      bannerEl.innerHTML = `
+        <span><strong>⚠ ${overdueCount} neuzavřen${overdueCount === 1 ? 'ý tiket' : 'é tikety'} po termínu!</strong> (Celkem otevřených: ${openCount})</span>
+        <button type="button" class="btn-secondary btn-sm" id="btnFilterOverdueFromNotif">Zobrazit</button>
+      `;
+      document.getElementById('btnFilterOverdueFromNotif')?.addEventListener('click', () => {
+        document.getElementById('filterStatus').value = 'overdue';
+        closeNotifDrawer();
+        switchView('tickets');
+        renderTicketList();
+      });
+    } else if (openCount > 0 && state.currentAdmin) {
+      bannerEl.classList.remove('hidden');
+      bannerEl.style.background = '#fffbeb';
+      bannerEl.style.borderColor = '#fde68a';
+      bannerEl.style.color = '#92400e';
+      bannerEl.innerHTML = `
+        <span>Otevřených neuzavřených tiketů: <strong>${openCount}</strong></span>
+        <button type="button" class="btn-secondary btn-sm" id="btnRunCheckFromDrawer">Poslat připomínky</button>
+      `;
+      document.getElementById('btnRunCheckFromDrawer')?.addEventListener('click', () => runCheckUnclosed(true));
+    } else {
+      bannerEl.classList.add('hidden');
+    }
+  }
+
+  if (!state.notifications || state.notifications.length === 0) {
+    listEl.innerHTML = `<div class="empty-state">Zatím žádná oznámení. Jakmile vznikne nový tiket, přijde odpověď nebo bude tiket dlouho neuzavřený, objeví se zde.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = state.notifications
+    .map(
+      (n) => `
+      <div class="notif-item ${n.read ? '' : 'unread'} sev-${escapeHtml(n.severity || 'info')}" data-notif-id="${n.id}" data-ticket-id="${n.ticketId || ''}">
+        <div class="notif-item-top">
+          <div class="notif-item-title">
+            ${!n.read ? '<span class="notif-unread-dot"></span>' : ''}
+            <span>${escapeHtml(n.title)}</span>
+          </div>
+          <span class="notif-item-time">${formatRelativeTime(n.createdAt)}</span>
+        </div>
+        <div class="notif-item-msg">${escapeHtml(n.message)}</div>
+      </div>
+    `
+    )
+    .join('');
+
+  listEl.querySelectorAll('.notif-item').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const notifId = Number(el.dataset.notifId);
+      const ticketId = el.dataset.ticketId ? Number(el.dataset.ticketId) : null;
+      try {
+        await api('/api/notifications/read', {
+          method: 'POST',
+          body: JSON.stringify({ id: notifId }),
+        });
+      } catch (_) {}
+      const localN = state.notifications.find((n) => n.id === notifId);
+      if (localN && !localN.read) {
+        localN.read = true;
+        state.unreadNotificationsCount = Math.max(0, (state.unreadNotificationsCount || 1) - 1);
+      }
+      updateNotificationBadge();
+      closeNotifDrawer();
+      if (ticketId && state.tickets.some((t) => t.id === ticketId)) {
+        state.selectedTicketId = ticketId;
+        switchView('tickets');
+        renderTicketList();
+        await loadTicketDetail(ticketId);
+      }
+    });
+  });
+}
+
+async function runCheckUnclosed(force = true) {
+  try {
+    const res = await api('/api/notifications/check-unclosed', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    });
+    if (res.reminded > 0) {
+      toast(`Odesláno ${res.reminded} připomínek k neuzavřeným tiketům (zkontrolováno ${res.checked}).`);
+    } else {
+      toast(`Zkontrolováno ${res.checked} otevřených tiketů – žádný nevyžaduje novou připomínku.`);
+    }
+    await refreshAll(state.selectedTicketId);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
 function statusClass(status) {
   return `pill-status-${String(status || '').replace(/\s+/g, '-')}`;
 }
@@ -171,6 +406,7 @@ async function refreshAll(selectTicketId = null) {
     clearTeacherSession();
   }
   state.settings = data.settings;
+  state.slaSettings = data.slaSettings || null;
   state.mailMode = data.mailMode;
   state.mailConfig = data.mailConfig || null;
   state.employees = data.employees || [];
@@ -179,7 +415,18 @@ async function refreshAll(selectTicketId = null) {
   state.teachers = data.teachers || [];
   state.tickets = data.tickets || [];
   state.emails = data.emails || [];
+  state.notifications = data.notifications || [];
+  state.unreadNotificationsCount = Number(data.unreadNotificationsCount || 0);
   state.stats = data.stats || {};
+
+  const newestNotif = state.notifications[0];
+  if (newestNotif) {
+    if (state.lastKnownNotifId === null) {
+      state.lastKnownNotifId = newestNotif.id;
+    } else if (newestNotif.id > state.lastKnownNotifId) {
+      state.lastKnownNotifId = newestNotif.id;
+    }
+  }
 
   const authGate = document.getElementById('authGate');
   const appShell = document.getElementById('appShell');
@@ -213,6 +460,7 @@ async function refreshAll(selectTicketId = null) {
 
   syncTeacherFormFields();
   renderSidebarStatus();
+  updateNotificationBadge();
   renderTopStats();
   populateSelects();
 
@@ -248,6 +496,9 @@ async function refreshAll(selectTicketId = null) {
 
   renderEmailView();
   renderAdminView();
+  if (!document.getElementById('notifDrawerBackdrop').classList.contains('hidden')) {
+    renderNotificationsDrawer();
+  }
 }
 
 function syncTeacherFormFields() {
@@ -352,12 +603,22 @@ function renderSidebarStatus() {
 
 function renderTopStats() {
   const s = state.stats;
-  document.getElementById('topStats').innerHTML = `
-    <div class="stat-pill"><strong>${s.newCount ?? 0}</strong><span>Nových</span></div>
-    <div class="stat-pill"><strong>${s.open ?? 0}</strong><span>Otevřených</span></div>
-    <div class="stat-pill"><strong>${s.resolved ?? 0}</strong><span>Vyřešených</span></div>
-    <div class="stat-pill"><strong>${s.emailsCount ?? 0}</strong><span>E-mailů</span></div>
+  const overdue = s.overdue ?? 0;
+  const high = s.highPriority ?? 0;
+  const el = document.getElementById('topStats');
+  el.innerHTML = `
+    <div class="stat-pill clickable" data-quick-filter="Nový" title="Zobrazit nové tikety"><strong>${s.newCount ?? 0}</strong><span>Nových</span></div>
+    <div class="stat-pill clickable" data-quick-filter="open" title="Zobrazit otevřené tikety"><strong>${s.open ?? 0}</strong><span>Otevřených</span></div>
+    <div class="stat-pill clickable ${overdue > 0 ? 'danger' : ''}" data-quick-filter="overdue" title="Neuzavřené tikety po SLA limitu"><strong>${overdue}</strong><span>Po termínu</span></div>
+    <div class="stat-pill clickable ${high > 0 ? 'warning' : ''}" data-quick-filter="high" title="Otevřené tikety s vysokou prioritou"><strong>${high}</strong><span>Vysoká prio</span></div>
+    <div class="stat-pill clickable" data-quick-filter="Vyřešeno" title="Zobrazit vyřešené tikety"><strong>${s.resolved ?? 0}</strong><span>Vyřešených</span></div>
   `;
+  el.querySelectorAll('[data-quick-filter]').forEach((pill) => {
+    pill.addEventListener('click', () => {
+      document.getElementById('filterStatus').value = pill.dataset.quickFilter;
+      renderTicketList();
+    });
+  });
 }
 
 function populateSelects() {
@@ -442,7 +703,15 @@ function getFilteredTickets() {
 
   return state.tickets.filter((t) => {
     if (statusFilter === 'open' && t.status === 'Vyřešeno') return false;
-    if (statusFilter !== 'all' && statusFilter !== 'open' && t.status !== statusFilter) return false;
+    if (statusFilter === 'overdue' && !t.overview?.isOverdue) return false;
+    if (statusFilter === 'needs_attention' && !t.overview?.needsAttention) return false;
+    if (statusFilter === 'high' && (t.status === 'Vyřešeno' || t.priority !== 'Vysoká')) return false;
+    if (
+      !['all', 'open', 'overdue', 'needs_attention', 'high'].includes(statusFilter) &&
+      t.status !== statusFilter
+    ) {
+      return false;
+    }
     if (assigneeFilter !== 'all' && String(t.assigneeId) !== assigneeFilter) return false;
     if (q) {
       const hay = normalizeCzech(
@@ -471,19 +740,35 @@ function renderTicketList() {
     .map((t) => {
       const emp = t.assignee || { initials: '?', color: '#64748b', name: 'Nepřiřazeno' };
       const isActive = t.id === state.selectedTicketId;
+      const ov = t.overview || {};
+      const slaBadge =
+        ov.slaStatus === 'overdue'
+          ? `<span class="pill pill-sla-overdue">⚠ Neuzavřen (${formatDurationCs(ov.ageMinutes)})</span>`
+          : ov.slaStatus === 'warning'
+          ? `<span class="pill pill-sla-warning">⏱ Blíží se limitu</span>`
+          : '';
+      const prioBadge =
+        t.priority === 'Vysoká' && t.status !== 'Vyřešeno'
+          ? `<span class="pill pill-prio-Vysoká">Vysoká</span>`
+          : '';
+      const checkBadge =
+        ov.checklistTotal > 0
+          ? `<span class="pill pill-channel">✓ ${ov.checklistDone}/${ov.checklistTotal}</span>`
+          : '';
       return `
-        <div class="ticket-card-item ${isActive ? 'active' : ''}" data-ticket-id="${t.id}">
+        <div class="ticket-card-item ${isActive ? 'active' : ''} ${ov.isOverdue ? 'is-overdue' : ''}" data-ticket-id="${t.id}">
           <div class="ticket-card-top">
             <span class="ticket-id">#${t.id} · ${escapeHtml(t.categoryName)}</span>
             <span class="pill ${statusClass(t.status)}">${escapeHtml(t.status)}</span>
           </div>
           <div class="ticket-card-title">${escapeHtml(t.title)}</div>
+          ${slaBadge || prioBadge || checkBadge ? `<div class="ticket-card-badges">${slaBadge}${prioBadge}${checkBadge}</div>` : ''}
           <div class="ticket-card-meta">
             <span class="assignee-mini">
               <span class="avatar-circle" style="background:${emp.color}">${escapeHtml(emp.initials)}</span>
               ${escapeHtml(emp.name)}
             </span>
-            <span>${escapeHtml(t.room)} · ${formatDateTime(t.updatedAt)}</span>
+            <span>${escapeHtml(t.room)} · ${formatRelativeTime(t.updatedAt)}</span>
           </div>
         </div>
       `;
@@ -543,23 +828,86 @@ function renderTicketDetail(ticket, messages) {
         `;
       }
       const isEmail = m.channel === 'E-mail';
+      const isInternal = Boolean(m.isInternal);
       return `
-        <div class="msg-row ${m.authorType}">
+        <div class="msg-row ${isInternal ? 'internal' : m.authorType}">
           <div class="msg-meta">
             <strong>${escapeHtml(m.authorName)}</strong>
-            <span class="pill pill-channel ${isEmail ? 'email' : ''}">${isEmail ? 'Přes E-mail' : 'Přes Web'}</span>
+            <span class="pill pill-channel ${isInternal ? 'internal' : isEmail ? 'email' : ''}">${
+        isInternal ? '🔒 Interní poznámka (učitel nevidí)' : isEmail ? 'Přes E-mail' : 'Přes Web'
+      }</span>
             <span>${formatDateTime(m.createdAt)}</span>
           </div>
           <div class="msg-bubble">${escapeHtml(m.body)}</div>
           ${
-            m.sentToEmail
-              ? `<div class="msg-email-tag">✓ Odesláno zároveň e-mailem učiteli (${escapeHtml(ticket.teacherEmail)})</div>`
+            !isInternal && m.sentToEmail
+              ? `<div class="msg-email-tag">✓ ${
+                  m.authorType === 'staff'
+                    ? `Odesláno zároveň e-mailem učiteli (${escapeHtml(ticket.teacherEmail)})`
+                    : `Přeposláno zároveň e-mailem řešiteli (${escapeHtml(emp.email || emp.name)})`
+                }</div>`
               : ''
           }
         </div>
       `;
     })
     .join('');
+
+  const ov = ticket.overview || {};
+  const isClosed = ticket.status === 'Vyřešeno';
+  const slaLabel = isClosed
+    ? `✓ Uzavřeno (vyřešeno za ${formatDurationCs(ov.ageMinutes)})`
+    : ov.isOverdue
+    ? `⚠ NEUZAVŘENO po limitu! Otevřeno ${formatDurationCs(ov.ageMinutes)} (limit ${ov.targetHours} h)`
+    : `⏱ Otevřeno ${formatDurationCs(ov.ageMinutes)} · Zbývá ${formatDurationCs(ov.remainingMinutes)} (limit ${ov.targetHours} h)`;
+
+  const checklist = Array.isArray(ticket.checklist) ? ticket.checklist : [];
+  const checklistDone = checklist.filter((i) => i.done).length;
+  const checklistHtml = state.currentAdmin
+    ? `
+      <div class="ticket-checklist-box">
+        <div class="checklist-header">
+          <span>📋 Kroky řešení (${checklistDone}/${checklist.length})</span>
+        </div>
+        ${
+          checklist.length > 0
+            ? `<div class="checklist-items">
+              ${checklist
+                .map(
+                  (item) => `
+                <div class="checklist-row ${item.done ? 'done' : ''}" data-step-id="${escapeHtml(item.id)}">
+                  <label>
+                    <input type="checkbox" class="chk-step-toggle" ${item.done ? 'checked' : ''} />
+                    <span>${escapeHtml(item.text)}</span>
+                  </label>
+                  <button type="button" class="checklist-del-btn" title="Odstranit krok">&times;</button>
+                </div>
+              `
+                )
+                .join('')}
+            </div>`
+            : ''
+        }
+        <form class="checklist-add-form" id="checklistAddForm">
+          <input type="text" id="checklistNewText" placeholder="Přidat krok řešení (např. Zkontrolovat HDMI kabel)..." maxlength="200" />
+          <button type="submit" class="btn-secondary btn-sm">+ Přidat</button>
+        </form>
+      </div>
+    `
+    : '';
+
+  const quickRepliesHtml =
+    state.currentAdmin && state.composerRole === 'staff'
+      ? `
+      <div class="quick-replies-bar" id="quickRepliesBar">
+        <span class="quick-replies-label">Rychlá odpověď:</span>
+        ${QUICK_REPLIES.map(
+          (qr, idx) =>
+            `<button type="button" class="quick-reply-chip" data-qr-idx="${idx}">${escapeHtml(qr.label)}</button>`
+        ).join('')}
+      </div>
+    `
+      : '';
 
   pane.innerHTML = `
     <div class="detail-header">
@@ -593,14 +941,43 @@ function renderTicketDetail(ticket, messages) {
         <span><strong>Kategorie:</strong> ${escapeHtml(ticket.categoryName)}</span>
       </div>
 
+      <div class="ticket-overview-bar sla-${escapeHtml(ov.slaStatus || 'ok')}">
+        <div class="ticket-overview-items">
+          <span class="overview-chip"><strong>${escapeHtml(slaLabel)}</strong></span>
+          <span class="overview-chip">Stav: <strong>${escapeHtml(ov.nextActionLabel || ticket.status)}</strong></span>
+          <span class="overview-chip">Zpráv: <strong>${ticket.messageCount ?? messages.length}</strong>${
+            ov.reminderCount > 0 ? ` · Upomínek: <strong>${ov.reminderCount}</strong>` : ''
+          }</span>
+        </div>
+        <div class="ticket-quick-actions">
+          ${
+            !isClosed
+              ? `<button type="button" class="btn-warn" id="btnNudgeTicket" title="Pošle upozornění a e-mailovou připomínku, že tiket stále není uzavřen">🔔 Poslat upomínku</button>`
+              : ''
+          }
+          ${
+            state.currentAdmin && !isClosed
+              ? `<button type="button" class="btn-success" id="btnQuickResolve">✓ Vyřešit a uzavřít</button>`
+              : ''
+          }
+          ${
+            state.currentAdmin && isClosed
+              ? `<button type="button" class="btn-secondary btn-sm" id="btnQuickReopen">↺ Znovu otevřít</button>`
+              : ''
+          }
+        </div>
+      </div>
+
       <div class="routing-banner">
         <strong>Auto-přiřazení:</strong> ${escapeHtml(ticket.routingReason)}
       </div>
+
+      ${checklistHtml}
     </div>
 
     <div class="chat-stream" id="chatStream">${msgHtml}</div>
 
-    <form class="chat-composer" id="chatComposerForm">
+    <form class="chat-composer ${state.currentAdmin && state.composerRole === 'staff' && state.isInternalNote ? 'internal-mode' : ''}" id="chatComposerForm">
       ${
         state.currentAdmin
           ? `
@@ -613,10 +990,16 @@ function renderTicketDetail(ticket, messages) {
             Odepsat jako učitel (${escapeHtml(ticket.teacherName)})
           </button>
         </div>
-        <label class="checkbox-label ${state.composerRole !== 'staff' ? 'hidden' : ''}" id="sendEmailWrap">
-          <input type="checkbox" id="chkSendEmail" checked />
-          Poslat odpověď zároveň na e-mail učitele
-        </label>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;" id="staffComposerOptions" class="${state.composerRole !== 'staff' ? 'hidden' : ''}">
+          <label class="checkbox-label">
+            <input type="checkbox" id="chkInternalNote" ${state.isInternalNote ? 'checked' : ''} />
+            🔒 Interní poznámka (učitel nevidí)
+          </label>
+          <label class="checkbox-label ${state.isInternalNote ? 'hidden' : ''}" id="sendEmailWrap">
+            <input type="checkbox" id="chkSendEmail" checked />
+            Poslat odpověď i na e-mail
+          </label>
+        </div>
       </div>
       `
           : `
@@ -627,13 +1010,18 @@ function renderTicketDetail(ticket, messages) {
       </div>
       `
       }
+      ${quickRepliesHtml}
       <div class="composer-input-row">
         <textarea id="chatMessageInput" placeholder="${
           state.currentAdmin && state.composerRole === 'staff'
-            ? 'Napište odpověď učiteli (odejde i jako e-mail s [Tiket #' + ticket.id + '])...'
+            ? state.isInternalNote
+              ? 'Napište interní poznámku pro tým (učitel ji neuvidí a neodejde e-mailem)...'
+              : 'Napište odpověď učiteli (odejde i jako e-mail s [Tiket #' + ticket.id + '])...'
             : 'Napište zprávu řešiteli do webového chatu...'
         }" required></textarea>
-        <button type="submit" class="btn-primary">Odeslat</button>
+        <button type="submit" class="btn-primary">${
+          state.currentAdmin && state.composerRole === 'staff' && state.isInternalNote ? 'Uložit poznámku' : 'Odeslat'
+        }</button>
       </div>
     </form>
   `;
@@ -698,20 +1086,145 @@ function renderTicketDetail(ticket, messages) {
     });
   }
 
+  // Rychlé akce: Upomínka, Vyřešit, Znovu otevřít
+  document.getElementById('btnNudgeTicket')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/tickets/${ticket.id}/remind`, { method: 'POST' });
+      toast(
+        res.target === 'teacher'
+          ? `Upomínka k neuzavřenému tiketu #${ticket.id} byla odeslána učiteli.`
+          : `Upomínka k neuzavřenému tiketu #${ticket.id} byla odeslána řešiteli.`
+      );
+      await refreshAll(ticket.id);
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnQuickResolve')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await api(`/api/tickets/${ticket.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'Vyřešeno' }),
+      });
+      toast(`Tiket #${ticket.id} byl označen jako Vyřešeno a uzavřen.`);
+      await refreshAll(ticket.id);
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnQuickReopen')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await api(`/api/tickets/${ticket.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'V řešení' }),
+      });
+      toast(`Tiket #${ticket.id} byl znovu otevřen.`);
+      await refreshAll(ticket.id);
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+    }
+  });
+
+  // Kontrolní seznam kroků řešení (Checklist)
+  const saveChecklist = async (nextChecklist) => {
+    try {
+      await api(`/api/tickets/${ticket.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ checklist: nextChecklist }),
+      });
+      await refreshAll(ticket.id);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+
+  document.getElementById('checklistAddForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('checklistNewText');
+    const text = input.value.trim();
+    if (!text) return;
+    const next = [...checklist, { id: `step-${Date.now()}`, text, done: false }];
+    input.value = '';
+    await saveChecklist(next);
+  });
+
+  pane.querySelectorAll('.chk-step-toggle').forEach((chk) => {
+    chk.addEventListener('change', async () => {
+      const stepId = chk.closest('.checklist-row').dataset.stepId;
+      const next = checklist.map((item) => (item.id === stepId ? { ...item, done: chk.checked } : item));
+      await saveChecklist(next);
+    });
+  });
+
+  pane.querySelectorAll('.checklist-del-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const stepId = btn.closest('.checklist-row').dataset.stepId;
+      const next = checklist.filter((item) => item.id !== stepId);
+      await saveChecklist(next);
+    });
+  });
+
+  const syncComposerUi = () => {
+    const isStaff = state.currentAdmin && state.composerRole === 'staff';
+    const staffOpts = document.getElementById('staffComposerOptions');
+    if (staffOpts) staffOpts.classList.toggle('hidden', !isStaff);
+    const emailWrap = document.getElementById('sendEmailWrap');
+    if (emailWrap) emailWrap.classList.toggle('hidden', !isStaff || state.isInternalNote);
+    const qrBar = document.getElementById('quickRepliesBar');
+    if (qrBar) qrBar.classList.toggle('hidden', !isStaff);
+    const form = document.getElementById('chatComposerForm');
+    if (form) form.classList.toggle('internal-mode', isStaff && state.isInternalNote);
+    const input = document.getElementById('chatMessageInput');
+    if (input) {
+      input.placeholder = isStaff
+        ? state.isInternalNote
+          ? 'Napište interní poznámku pro tým (učitel ji neuvidí a neodejde e-mailem)...'
+          : `Napište odpověď učiteli (odejde i jako e-mail s [Tiket #${ticket.id}])...`
+        : 'Napište doplnění za učitele do webového chatu...';
+    }
+    const submitBtn = form?.querySelector('button[type="submit"]');
+    if (submitBtn) {
+      submitBtn.textContent = isStaff && state.isInternalNote ? 'Uložit poznámku' : 'Odeslat';
+    }
+  };
+
   pane.querySelectorAll('.role-switch button').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.composerRole = btn.dataset.role;
+      if (state.composerRole !== 'staff') state.isInternalNote = false;
       pane.querySelectorAll('.role-switch button').forEach((b) => {
         b.classList.toggle('active', b.dataset.role === state.composerRole);
       });
-      const emailWrap = document.getElementById('sendEmailWrap');
-      if (emailWrap) emailWrap.classList.toggle('hidden', state.composerRole !== 'staff');
+      const chkInt = document.getElementById('chkInternalNote');
+      if (chkInt) chkInt.checked = state.isInternalNote;
+      syncComposerUi();
+    });
+  });
+
+  document.getElementById('chkInternalNote')?.addEventListener('change', (e) => {
+    state.isInternalNote = e.target.checked;
+    syncComposerUi();
+  });
+
+  pane.querySelectorAll('.quick-reply-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const qr = QUICK_REPLIES[Number(btn.dataset.qrIdx)];
+      if (!qr) return;
       const input = document.getElementById('chatMessageInput');
       if (input) {
-        input.placeholder =
-          state.composerRole === 'staff'
-            ? `Napište odpověď učiteli (odejde i jako e-mail s [Tiket #${ticket.id}])...`
-            : 'Napište doplnění za učitele do webového chatu...';
+        input.value = input.value.trim() ? `${input.value.trim()}\n${qr.text}` : qr.text;
+        input.focus();
       }
     });
   });
@@ -731,6 +1244,7 @@ function renderTicketDetail(ticket, messages) {
     if (!body) return;
     const submitBtn = chatForm.querySelector('button[type="submit"]');
     const sendEmailCopy = document.getElementById('chkSendEmail')?.checked ?? true;
+    const isInternal = Boolean(state.currentAdmin && state.composerRole === 'staff' && state.isInternalNote);
 
     submitBtn.disabled = true;
     try {
@@ -739,12 +1253,15 @@ function renderTicketDetail(ticket, messages) {
         body: JSON.stringify({
           body,
           authorType: state.composerRole,
-          sendEmailCopy,
+          sendEmailCopy: !isInternal && sendEmailCopy,
+          isInternal,
         }),
       });
 
       toast(
-        state.composerRole === 'staff' && sendEmailCopy
+        isInternal
+          ? `Interní poznámka uložena k tiketu #${ticket.id} (učitel ji nevidí).`
+          : state.composerRole === 'staff' && sendEmailCopy
           ? `Odpověď uložena do tiketu #${ticket.id} a odeslána učiteli na e-mail.`
           : `Zpráva byla přidána do tiketu #${ticket.id}.`
       );
@@ -910,9 +1427,18 @@ function renderEmailDetail(em) {
   const pane = document.getElementById('emailDetailPane');
   if (!em) return;
 
-  const ticketExists = Boolean(em.ticketId && state.tickets.some((t) => t.id === em.ticketId));
-  const isTeacherTicketEmail =
-    em.direction === 'outbound' && /\[Tiket\s*#\d+\]/i.test(em.subject) && ticketExists;
+  const targetTicket = em.ticketId ? state.tickets.find((t) => t.id === em.ticketId) : null;
+  const ticketExists = Boolean(targetTicket);
+  const recipientLower = String(em.to || '').trim().toLowerCase();
+  const isStaffRecipient =
+    ticketExists &&
+    recipientLower !== String(targetTicket.teacherEmail || '').trim().toLowerCase() &&
+    state.employees.some((e) => String(e.email || '').trim().toLowerCase() === recipientLower);
+  const canQuickReply =
+    em.direction === 'outbound' &&
+    ticketExists &&
+    (state.currentAdmin ||
+      recipientLower === String(state.currentTeacher?.email || '').trim().toLowerCase());
 
   pane.innerHTML = `
     <div class="email-detail-inner">
@@ -935,14 +1461,26 @@ function renderEmailDetail(em) {
       <div class="email-body-box">${escapeHtml(em.body)}</div>
 
       ${
-        isTeacherTicketEmail
+        canQuickReply
           ? `
         <form class="email-reply-sim" id="quickEmailReplyForm">
-          <h4>Vyzkoušet odpověď učitele přes e-mail</h4>
+          <h4>${
+            isStaffRecipient
+              ? 'Vyzkoušet odpověď řešitele přes e-mail'
+              : 'Vyzkoušet odpověď učitele přes e-mail'
+          }</h4>
           <p style="font-size:12.5px;color:#1e40af;margin-bottom:10px;">
-            Napište odpověď tak, jak by ji učitel odeslal z Outlooku. Systém v předmětu najde <code>[Tiket #${em.ticketId}]</code>, ořízne starou citaci a text vloží rovnou do chatu v tiketu.
+            ${
+              isStaffRecipient
+                ? `Napište odpověď tak, jak by ji řešitel odeslal z Outlooku. Systém ji přiřadí do <code>Tiketu #${em.ticketId}</code> a automaticky přepošle učiteli na jeho e-mail.`
+                : `Napište odpověď tak, jak by ji učitel odeslal z Outlooku. Systém v předmětu najde <code>[Tiket #${em.ticketId}]</code>, ořízne starou citaci, vloží text do chatu tiketu a přepošle ho řešiteli.`
+            }
           </p>
-          <textarea id="quickReplyText" rows="3" style="width:100%;margin-bottom:10px;" required placeholder="Např.: Děkuji, už jsem zkusil restartovat notebook a pořád nic. Můžete se stavit v 10:30?"></textarea>
+          <textarea id="quickReplyText" rows="3" style="width:100%;margin-bottom:10px;" required placeholder="${
+            isStaffRecipient
+              ? 'Např.: Dobrý den, v 10:30 se stavím v učebně s náhradním HDMI kabelem.'
+              : 'Např.: Děkuji, už jsem zkusil restartovat notebook a pořád nic. Můžete se stavit v 10:30?'
+          }"></textarea>
           <button type="submit" class="btn-primary">Odeslat odpověď e-mailem (jako ${escapeHtml(em.to)})</button>
         </form>
       `
@@ -986,6 +1524,7 @@ function renderEmailDetail(em) {
             fromEmail: em.to,
             subject: replySubject,
             body: rawBodyWithQuote,
+            inReplyTo: em.messageId || null,
           }),
         });
 
@@ -1297,11 +1836,18 @@ function renderAdminView() {
     });
   });
 
-  // 4. Nastavení školy & Outlook SMTP/IMAP
+  // 4. Nastavení školy, SLA & Outlook SMTP/IMAP
   if (state.settings) {
     document.getElementById('setHelpdeskTitle').value = state.settings.helpdeskTitle || '';
     document.getElementById('setSchoolName').value = state.settings.schoolName || '';
     document.getElementById('setHelpdeskEmail').value = state.settings.helpdeskEmail || '';
+  }
+  if (state.slaSettings) {
+    document.getElementById('setSlaHigh').value = state.slaSettings.highHours ?? 4;
+    document.getElementById('setSlaNormal').value = state.slaSettings.normalHours ?? 24;
+    document.getElementById('setSlaLow').value = state.slaSettings.lowHours ?? 72;
+    document.getElementById('setSlaInterval').value = state.slaSettings.reminderIntervalHours ?? 24;
+    document.getElementById('setSlaAutoEnabled').checked = state.slaSettings.autoReminderEnabled !== false;
   }
   if (state.mailConfig) {
     document.getElementById('setSmtpHost').value = state.mailConfig.smtpHost || '';
@@ -1491,11 +2037,54 @@ function initEvents() {
     }
   });
 
-  // Zavření otevřených modálů klávesou Escape
+  // Zavření otevřených modálů a panelu oznámení klávesou Escape
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach((m) => m.classList.add('hidden'));
+      closeNotifDrawer();
     }
+  });
+
+  // Centrum oznámení (Notification Center)
+  document.getElementById('navBtnNotifications')?.addEventListener('click', openNotifDrawer);
+  document.getElementById('btnCloseNotifDrawer')?.addEventListener('click', closeNotifDrawer);
+  document.getElementById('notifDrawerBackdrop')?.addEventListener('click', (e) => {
+    if (e.target.id === 'notifDrawerBackdrop') closeNotifDrawer();
+  });
+  document.getElementById('btnMarkAllNotifRead')?.addEventListener('click', async () => {
+    try {
+      await api('/api/notifications/read', {
+        method: 'POST',
+        body: JSON.stringify({ all: true }),
+      });
+      state.notifications.forEach((n) => (n.read = true));
+      state.unreadNotificationsCount = 0;
+      updateNotificationBadge();
+      renderNotificationsDrawer();
+      toast('Všechna oznámení byla označena jako přečtená.');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  document.getElementById('btnEnableBrowserNotif')?.addEventListener('click', async () => {
+    if (!('Notification' in window)) return;
+    if (Notification.permission === 'granted') {
+      sendBrowserNotification('SPŠD Helpdesk', 'Desktop oznámení jsou zapnuta a fungují!');
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    renderNotificationsDrawer();
+    if (perm === 'granted') {
+      toast('Desktop oznámení v prohlížeči byla zapnuta!');
+      sendBrowserNotification('SPŠD Helpdesk', 'Oznámení o tiketech jsou aktivní.');
+    } else {
+      toast('Prohlížeč nepovolil desktop oznámení.', 'error');
+    }
+  });
+  document.getElementById('chkNotifSound')?.addEventListener('change', (e) => {
+    state.soundEnabled = e.target.checked;
+    localStorage.setItem(NOTIF_SOUND_KEY, String(state.soundEnabled));
+    if (state.soundEnabled) playNotifSound();
   });
 
   // Filtry tiketů
@@ -1789,6 +2378,29 @@ function initEvents() {
     }
   });
 
+  // Admin: Nastavení SLA a automatických připomínek neuzavřených tiketů
+  document.getElementById('slaSettingsForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/settings/sla', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          highHours: Number(document.getElementById('setSlaHigh').value) || 4,
+          normalHours: Number(document.getElementById('setSlaNormal').value) || 24,
+          lowHours: Number(document.getElementById('setSlaLow').value) || 72,
+          reminderIntervalHours: Number(document.getElementById('setSlaInterval').value) || 24,
+          autoReminderEnabled: document.getElementById('setSlaAutoEnabled').checked,
+        }),
+      });
+      toast('Limity SLA a automatické připomínky byly uloženy.');
+      await refreshAll(state.selectedTicketId);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('btnCheckUnclosedNow')?.addEventListener('click', () => runCheckUnclosed(true));
+
   // Admin: Vyčistit všechny tikety a e-maily
   document.getElementById('btnResetDemo').addEventListener('click', async () => {
     if (!confirm('Opravdu chcete vymazat všechny tikety a e-maily a vrátit čistý stav?')) return;
@@ -1806,3 +2418,39 @@ function initEvents() {
 
 initEvents();
 refreshAll().catch((err) => toast(err.message, 'error'));
+
+// Živé aktualizace oznámení a stavu tiketů na pozadí (každých 20 s)
+setInterval(async () => {
+  if (!state.authenticated || document.hidden) return;
+  try {
+    const data = await api('/api/bootstrap');
+    if (!data.authenticated) return;
+    const prevMaxId = state.lastKnownNotifId || 0;
+    const incoming = data.notifications || [];
+    const brandNew = incoming.filter((n) => n.id > prevMaxId && !n.read);
+
+    state.tickets = data.tickets || [];
+    state.emails = data.emails || [];
+    state.notifications = incoming;
+    state.unreadNotificationsCount = Number(data.unreadNotificationsCount || 0);
+    state.stats = data.stats || {};
+    if (incoming[0] && incoming[0].id > prevMaxId) {
+      state.lastKnownNotifId = incoming[0].id;
+    }
+
+    renderSidebarStatus();
+    updateNotificationBadge();
+    renderTopStats();
+    renderTicketList();
+    if (!document.getElementById('notifDrawerBackdrop').classList.contains('hidden')) {
+      renderNotificationsDrawer();
+    }
+
+    if (brandNew.length > 0) {
+      const top = brandNew[0];
+      playNotifSound();
+      toast(`🔔 ${top.title}: ${top.message.slice(0, 90)}`);
+      sendBrowserNotification(top.title, top.message, top.ticketId);
+    }
+  } catch (_) {}
+}, 20000);

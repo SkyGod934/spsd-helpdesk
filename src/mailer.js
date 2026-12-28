@@ -1,4 +1,5 @@
 const { routeTicket } = require('./routing');
+const { addNotification } = require('./notifications');
 
 const REPLY_DELIMITER = '--- Odpovězte nad tento řádek ---';
 
@@ -122,6 +123,46 @@ function buildOutlookHtml(subject, body, helpdeskName) {
 </html>`;
 }
 
+function getEmailDomain(email) {
+  const clean = String(email || '').trim();
+  const at = clean.lastIndexOf('@');
+  const domain = at !== -1 ? clean.slice(at + 1).replace(/[^a-z0-9.-]/gi, '') : '';
+  return domain || 'helpdesk.local';
+}
+
+function generateMessageId(ticketId, fromEmail) {
+  const domain = getEmailDomain(fromEmail);
+  const rand = Math.random().toString(36).slice(2, 10);
+  const prefix = ticketId ? `ticket-${ticketId}` : 'mail';
+  return `<${prefix}-${Date.now()}-${rand}@${domain}>`;
+}
+
+function normalizeMessageId(id) {
+  return String(id || '').trim().toLowerCase();
+}
+
+function collectTicketThreadHeaders(db, ticketId) {
+  if (!ticketId || !Array.isArray(db?.emails)) {
+    return { inReplyTo: null, references: [] };
+  }
+  const ids = [];
+  for (let i = db.emails.length - 1; i >= 0; i -= 1) {
+    const em = db.emails[i];
+    if (em.ticketId === ticketId && em.messageId) {
+      if (!ids.includes(em.messageId)) {
+        ids.push(em.messageId);
+      }
+    }
+  }
+  if (ids.length === 0) {
+    return { inReplyTo: null, references: [] };
+  }
+  return {
+    inReplyTo: ids[ids.length - 1],
+    references: ids.slice(-10),
+  };
+}
+
 /**
  * Odešle e-mail (přes Outlook / SMTP pokud je nastaveno, jinak uloží v Demo režimu)
  * a zapíše ho do logu v databázi.
@@ -133,18 +174,29 @@ async function sendEmail(db, saveDb, { to, subject, body, html = null, ticketId 
   let delivered = false;
   let smtpError = null;
 
+  const fromAddr = cfg.smtp.user || cfg.helpdeskEmail;
+  const replyToAddr = cfg.imap.user || cfg.helpdeskEmail || fromAddr;
+  const messageId = generateMessageId(ticketId, fromAddr);
+  const thread = collectTicketThreadHeaders(db, ticketId);
+
   if (transporter) {
     try {
       const safeName = String(cfg.helpdeskName || 'Helpdesk').replace(/["\r\n]/g, '').trim();
-      const fromAddr = cfg.smtp.user || cfg.helpdeskEmail;
       const mailOptions = {
         from: `"${safeName}" <${fromAddr}>`,
-        replyTo: cfg.helpdeskEmail || fromAddr,
+        replyTo: replyToAddr,
         to,
         subject,
         text: body,
         html: html || buildOutlookHtml(subject, body, cfg.helpdeskName),
+        messageId,
       };
+      if (thread.inReplyTo) {
+        mailOptions.inReplyTo = thread.inReplyTo;
+      }
+      if (thread.references.length > 0) {
+        mailOptions.references = thread.references;
+      }
       if (
         !skipCopy &&
         cfg.outlookCopyEmail &&
@@ -165,10 +217,12 @@ async function sendEmail(db, saveDb, { to, subject, body, html = null, ticketId 
     id: db.nextEmailId++,
     ticketId: ticketId || null,
     direction: 'outbound',
-    from: cfg.smtp.user || cfg.helpdeskEmail,
+    from: fromAddr,
     to,
     subject,
     body,
+    messageId,
+    inReplyTo: thread.inReplyTo,
     status,
     delivered,
     smtpError,
@@ -217,25 +271,95 @@ function stripEmailQuote(rawBody) {
 }
 
 /**
- * Vytáhne číslo tiketu z předmětu ve tvaru [Tiket #104].
+ * Vytáhne číslo tiketu z předmětu (např. [Tiket #104], [Nový tiket #104], [Přiřazen tiket #104], tiketu #104).
  */
 function extractTicketId(subject) {
-  const match = String(subject || '').match(/\[Tiket\s*#(\d+)\]/i);
-  return match ? Number(match[1]) : null;
+  const str = String(subject || '');
+  const bracketMatch = str.match(/\[[^\]]*tiket[u]?\s*#(\d+)[^\]]*\]/i);
+  if (bracketMatch) return Number(bracketMatch[1]);
+  const plainMatch = str.match(/\btiket[u]?\s*#(\d+)\b/i);
+  return plainMatch ? Number(plainMatch[1]) : null;
+}
+
+function normalizeSubjectForThread(subject) {
+  return String(subject || '')
+    .replace(/^(?:\s*(?:re|fw|fwd|aw|odp|odpov[ěe][ďd])\s*:\s*)+/gi, '')
+    .replace(/\[[^\]]*tiket[u]?\s*#\d+[^\]]*\]\s*/gi, '')
+    .replace(/\s*\(Vyřešeno\)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Najde existující tiket podle:
+ * 1) čísla tiketu v předmětu ([Tiket #ID])
+ * 2) e-mailových hlaviček In-Reply-To / References
+ * 3) shodného předmětu u odpovědi (Re:/Fwd:) od účastníka daného tiketu
+ */
+function findMatchingTicket(db, { subject, fromEmail, inReplyTo = null, references = [] }) {
+  const bySubjectId = extractTicketId(subject);
+  if (bySubjectId) {
+    const found = (db.tickets || []).find((t) => t.id === bySubjectId);
+    if (found) return found;
+  }
+
+  // 2) Párování podle hlaviček vlákna (In-Reply-To / References)
+  const refIds = new Set(
+    [inReplyTo, ...(Array.isArray(references) ? references : references ? [references] : [])]
+      .filter(Boolean)
+      .map(normalizeMessageId)
+  );
+  if (refIds.size > 0 && Array.isArray(db.emails)) {
+    const matchedEmail = db.emails.find(
+      (em) => em.ticketId && em.messageId && refIds.has(normalizeMessageId(em.messageId))
+    );
+    if (matchedEmail) {
+      const found = (db.tickets || []).find((t) => t.id === matchedEmail.ticketId);
+      if (found) return found;
+    }
+  }
+
+  // 3) Fallback: odpověď (Re:/Odp:/Fwd:) se shodným normalizovaným předmětem
+  const isReplySubject = /^\s*(?:re|fw|fwd|aw|odp|odpov[ěe][ďd])\s*:/i.test(String(subject || ''));
+  const normSubj = normalizeSubjectForThread(subject);
+  if (isReplySubject && normSubj.length >= 3) {
+    const cleanFrom = String(fromEmail || '').trim().toLowerCase();
+    const isStaffSender =
+      (db.employees || []).some((e) => String(e.email || '').trim().toLowerCase() === cleanFrom) ||
+      (db.admins || []).some((a) => String(a.email || '').trim().toLowerCase() === cleanFrom);
+
+    const candidates = (db.tickets || []).filter((t) => {
+      if (normalizeSubjectForThread(t.title) !== normSubj) return false;
+      const isTicketTeacher = String(t.teacherEmail || '').trim().toLowerCase() === cleanFrom;
+      return isTicketTeacher || isStaffSender;
+    });
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+      return candidates[0];
+    }
+  }
+
+  return null;
 }
 
 /**
  * Zpracuje příchozí e-mail (buď z reálného IMAP, nebo ze simulátoru ve webu):
- * - Pokud předmět obsahuje [Tiket #ID] → připíše zprávu do chatu daného tiketu.
+ * - Pokud patří do existujícího tiketu (podle [Tiket #ID], In-Reply-To/References nebo Re: předmětu)
+ *   → připíše zprávu do chatu daného tiketu a automaticky přepošle protistraně (učitel ↔ řešitel).
  * - Pokud ne → založí nový tiket a automaticky ho přiřadí správnému řešiteli.
  */
-async function processInboundEmail(db, saveDb, { fromEmail, fromName, subject, body }) {
+async function processInboundEmail(
+  db,
+  saveDb,
+  { fromEmail, fromName, subject, body, messageId = null, inReplyTo = null, references = [] }
+) {
   const cfg = getConfig(db);
   const cleanFrom = String(fromEmail || '').trim().toLowerCase();
   const cleanSubject = String(subject || '').trim() || '(Bez předmětu)';
 
   // Ochrana proti zacyklení
-  const ownAddresses = [cfg.helpdeskEmail, cfg.smtp.user]
+  const ownAddresses = [cfg.helpdeskEmail, cfg.smtp.user, cfg.imap.user]
     .filter(Boolean)
     .map((addr) => addr.trim().toLowerCase());
   if (
@@ -246,8 +370,13 @@ async function processInboundEmail(db, saveDb, { fromEmail, fromName, subject, b
     return { ignored: true, reason: 'Ignorováno (vlastní adresa nebo automatická odpověď).' };
   }
 
+  // Deduplikace podle Message-ID (ochrana proti dvojímu stažení stejného e-mailu přes IMAP)
+  const normMsgId = normalizeMessageId(messageId);
+  if (normMsgId && (db.emails || []).some((em) => normalizeMessageId(em.messageId) === normMsgId)) {
+    return { ignored: true, reason: 'Ignorováno (tento e-mail už byl dříve zpracován).' };
+  }
+
   const cleanText = stripEmailQuote(body);
-  const ticketId = extractTicketId(cleanSubject);
   const explicitFromName = String(fromName || '').trim();
   const fallbackNameFromEmail = cleanFrom
     .split('@')[0]
@@ -256,76 +385,126 @@ async function processInboundEmail(db, saveDb, { fromEmail, fromName, subject, b
     .join(' ');
   const senderDisplayName = explicitFromName || fallbackNameFromEmail;
 
-  // A) Odpověď do existujícího tiketu
-  if (ticketId) {
-    const ticket = db.tickets.find((t) => t.id === ticketId);
-    if (ticket) {
-      const nowIso = new Date().toISOString();
-      const matchedTeacher =
-        !explicitFromName && cleanFrom === String(ticket.teacherEmail || '').trim().toLowerCase();
-      const authorName = matchedTeacher ? ticket.teacherName : senderDisplayName || ticket.teacherName;
+  // A) Odpověď do existujícího tiketu (učitel i řešitel v jednom vlákně!)
+  const ticket = findMatchingTicket(db, {
+    subject: cleanSubject,
+    fromEmail: cleanFrom,
+    inReplyTo,
+    references,
+  });
 
-      const msg = {
+  if (ticket) {
+    const nowIso = new Date().toISOString();
+    const ticketTeacherEmail = String(ticket.teacherEmail || '').trim().toLowerCase();
+    const matchedEmployee = (db.employees || []).find(
+      (e) => String(e.email || '').trim().toLowerCase() === cleanFrom
+    );
+    const matchedAdmin = (db.admins || []).find(
+      (a) => String(a.email || '').trim().toLowerCase() === cleanFrom
+    );
+
+    // Pokud nepíše samotný učitel z tiketu, ale řešitel (zaměstnanec/admin), jde o odpověď podpory
+    const isStaffReply = cleanFrom !== ticketTeacherEmail && Boolean(matchedEmployee || matchedAdmin);
+    const authorType = isStaffReply ? 'staff' : 'teacher';
+
+    let authorName;
+    if (isStaffReply) {
+      authorName = matchedEmployee?.name || matchedAdmin?.name || senderDisplayName;
+    } else {
+      const matchedTeacher = !explicitFromName && cleanFrom === ticketTeacherEmail;
+      authorName = matchedTeacher ? ticket.teacherName : senderDisplayName || ticket.teacherName;
+    }
+
+    const msg = {
+      id: db.nextMessageId++,
+      ticketId: ticket.id,
+      authorName,
+      authorEmail: cleanFrom,
+      authorType,
+      channel: 'E-mail',
+      body: cleanText,
+      sentToEmail: true,
+      createdAt: nowIso,
+    };
+    db.messages.push(msg);
+
+    let statusNote = null;
+    if (isStaffReply && ticket.status === 'Nový') {
+      ticket.status = 'V řešení';
+      statusNote = `Řešitel ${authorName} odpověděl e-mailem – stav tiketu byl přepnut na „V řešení“.`;
+    } else if (!isStaffReply && (ticket.status === 'Čeká na učitele' || ticket.status === 'Vyřešeno')) {
+      ticket.status = 'V řešení';
+      ticket.resolvedAt = null;
+      statusNote = 'Učitel odpověděl e-mailem – stav tiketu byl automaticky přepnut na „V řešení“.';
+    }
+    ticket.updatedAt = nowIso;
+
+    if (statusNote) {
+      db.messages.push({
         id: db.nextMessageId++,
         ticketId: ticket.id,
-        authorName,
-        authorEmail: cleanFrom,
-        authorType: 'teacher',
-        channel: 'E-mail',
-        body: cleanText,
+        authorName: 'Systém',
+        authorEmail: cfg.helpdeskEmail,
+        authorType: 'system',
+        channel: 'Systém',
+        body: statusNote,
         sentToEmail: false,
         createdAt: nowIso,
-      };
-      db.messages.push(msg);
+      });
+    }
 
-      let reopened = false;
-      if (ticket.status === 'Čeká na učitele' || ticket.status === 'Vyřešeno') {
-        ticket.status = 'V řešení';
-        reopened = true;
-      }
-      ticket.updatedAt = nowIso;
+    const inboundEmail = {
+      id: db.nextEmailId++,
+      ticketId: ticket.id,
+      direction: 'inbound',
+      from: cleanFrom,
+      to: cfg.imap.user || cfg.helpdeskEmail,
+      subject: cleanSubject,
+      body: cleanText,
+      messageId: messageId || generateMessageId(ticket.id, cleanFrom),
+      inReplyTo: inReplyTo || null,
+      status: isStaffReply
+        ? `Odpověď řešitele přiřazena k tiketu #${ticket.id}`
+        : `Odpověď učitele přiřazena k tiketu #${ticket.id}`,
+      createdAt: nowIso,
+    };
+    db.emails.unshift(inboundEmail);
+    addNotification(db, null, {
+      type: 'reply',
+      severity: isStaffReply ? 'info' : 'warning',
+      title: isStaffReply
+        ? `Odpověď řešitele u tiketu #${ticket.id}`
+        : `Nová e-mailová odpověď u tiketu #${ticket.id}`,
+      message: `${authorName}: ${cleanText.slice(0, 120)}${cleanText.length > 120 ? '…' : ''}`,
+      ticketId: ticket.id,
+      audience: 'all',
+      teacherEmail: ticket.teacherEmail,
+    });
+    saveDb();
 
-      if (reopened) {
-        db.messages.push({
-          id: db.nextMessageId++,
+    // Obousměrné přeposlání protistraně v jednom vlákně [Tiket #ID]
+    if (isStaffReply) {
+      if (ticket.teacherEmail) {
+        await sendEmail(db, saveDb, {
+          to: ticket.teacherEmail,
+          subject: `Re: [Tiket #${ticket.id}] ${ticket.title}`,
+          body: `${REPLY_DELIMITER}\n\nDobrý den,\nřešitel ${authorName} odpověděl k vašemu tiketu #${ticket.id}:\n\n„${cleanText}“\n\nAktuální stav tiketu: ${ticket.status}\nPro pokračování v konverzaci stačí odpovědět na tento e-mail (nad čáru nahoře).`,
           ticketId: ticket.id,
-          authorName: 'Systém',
-          authorEmail: cfg.helpdeskEmail,
-          authorType: 'system',
-          channel: 'Systém',
-          body: 'Učitel odpověděl e-mailem – stav tiketu byl automaticky přepnut na „V řešení“.',
-          sentToEmail: false,
-          createdAt: nowIso,
         });
       }
-
-      const inboundEmail = {
-        id: db.nextEmailId++,
-        ticketId: ticket.id,
-        direction: 'inbound',
-        from: cleanFrom,
-        to: cfg.helpdeskEmail,
-        subject: cleanSubject,
-        body: cleanText,
-        status: `Přiřazeno k tiketu #${ticket.id}`,
-        createdAt: nowIso,
-      };
-      db.emails.unshift(inboundEmail);
-      saveDb();
-
-      // Notifikace řešiteli na jeho pracovní e-mail
-      const assignee = db.employees.find((e) => e.id === ticket.assigneeId);
-      if (assignee) {
+    } else {
+      const assignee = (db.employees || []).find((e) => e.id === ticket.assigneeId);
+      if (assignee && assignee.email && assignee.email.trim().toLowerCase() !== cleanFrom) {
         await sendEmail(db, saveDb, {
           to: assignee.email,
-          subject: `[Interní upozornění] Nová odpověď v tiketu #${ticket.id}`,
-          body: `Dobrý den,\n\nučitel ${msg.authorName} odpověděl e-mailem v tiketu #${ticket.id} (${ticket.title}):\n\n„${cleanText}“\n\nOtevřete prosím webový Helpdesk pro odpověď.`,
+          subject: `Re: [Tiket #${ticket.id}] ${ticket.title}`,
+          body: `${REPLY_DELIMITER}\n\nDobrý den,\nučitel ${msg.authorName} odpověděl e-mailem v tiketu #${ticket.id} (${ticket.title}):\n\n„${cleanText}“\n\nMůžete odpovědět přímo na tento e-mail (nad čáru nahoře) – vaše odpověď se automaticky zapíše do tiketu #${ticket.id} a odešle se učiteli.`,
           ticketId: ticket.id,
         });
       }
-
-      return { action: 'replied', ticket, message: msg, email: inboundEmail };
     }
+
+    return { action: 'replied', authorType, ticket, message: msg, email: inboundEmail };
   }
 
   // B) Úplně nový tiket založený přes e-mail
@@ -350,6 +529,10 @@ async function processInboundEmail(db, saveDb, { fromEmail, fromName, subject, b
     priority: 'Normální',
     source: 'E-mail',
     routingReason: routing.reason,
+    checklist: [],
+    resolvedAt: null,
+    lastReminderAt: null,
+    reminderCount: 0,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
@@ -384,13 +567,24 @@ async function processInboundEmail(db, saveDb, { fromEmail, fromName, subject, b
     ticketId: newTicket.id,
     direction: 'inbound',
     from: cleanFrom,
-    to: cfg.helpdeskEmail,
+    to: cfg.imap.user || cfg.helpdeskEmail,
     subject: cleanSubject,
     body: cleanText,
+    messageId: messageId || generateMessageId(newTicket.id, cleanFrom),
+    inReplyTo: inReplyTo || null,
     status: `Vytvořen nový tiket #${newTicket.id}`,
     createdAt: nowIso,
   };
   db.emails.unshift(inboundEmail);
+  addNotification(db, null, {
+    type: 'new_ticket',
+    severity: 'info',
+    title: `Nový tiket #${newTicket.id} z e-mailu`,
+    message: `${senderDisplayName}: ${newTicket.title} → ${routing.assignee.name}`,
+    ticketId: newTicket.id,
+    audience: 'all',
+    teacherEmail: newTicket.teacherEmail,
+  });
   saveDb();
 
   // Automatické potvrzení učiteli s [Tiket #ID]
@@ -401,12 +595,12 @@ async function processInboundEmail(db, saveDb, { fromEmail, fromName, subject, b
     ticketId: newTicket.id,
   });
 
-  // Notifikace přiřazenému zaměstnanci
+  // Notifikace přiřazenému zaměstnanci se shodným [Tiket #ID], aby mohl odpovídat přímo z Outlooku
   if (routing.assignee && routing.assignee.email) {
     await sendEmail(db, saveDb, {
       to: routing.assignee.email,
-      subject: `[Nový tiket #${newTicket.id}] ${newTicket.title}`,
-      body: `Dobrý den,\nbyl vám automaticky přiřazen nový tiket #${newTicket.id} od ${senderDisplayName} (${cleanFrom}).\n\nKategorie: ${routing.category.name}\nDůvod přiřazení: ${routing.reason}\n\nZpráva:\n${cleanText}`,
+      subject: `[Tiket #${newTicket.id}] ${newTicket.title}`,
+      body: `${REPLY_DELIMITER}\n\nDobrý den,\nbyl vám automaticky přiřazen nový tiket #${newTicket.id} od ${senderDisplayName} (${cleanFrom}).\n\nKategorie: ${routing.category.name}\nDůvod přiřazení: ${routing.reason}\n\nZpráva:\n${cleanText}\n\nMůžete odpovědět přímo na tento e-mail (nad čáru nahoře) – vaše odpověď se zapíše do tiketu #${newTicket.id} a přepošle se učiteli.`,
       ticketId: newTicket.id,
     });
   }
@@ -465,12 +659,20 @@ function startImapPoller(loadDb, saveDb) {
           const parsed = await simpleParser(msg.source);
           const fromObj = parsed.from?.value?.[0];
           const textBody = parsed.text || stripHtmlTags(parsed.html);
+          const references = Array.isArray(parsed.references)
+            ? parsed.references
+            : parsed.references
+            ? [parsed.references]
+            : [];
           const db = loadDb();
           await processInboundEmail(db, saveDb, {
             fromEmail: fromObj?.address || '',
             fromName: fromObj?.name || '',
             subject: parsed.subject || '',
             body: textBody || '(Prázdný e-mail)',
+            messageId: parsed.messageId || null,
+            inReplyTo: parsed.inReplyTo || null,
+            references,
           });
           await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
         }
@@ -500,5 +702,6 @@ module.exports = {
   processInboundEmail,
   stripEmailQuote,
   extractTicketId,
+  findMatchingTicket,
   startImapPoller,
 };

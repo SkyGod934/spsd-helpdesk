@@ -136,6 +136,12 @@
           <span class="nav-badge muted" id="badgeEmailCount">0</span>
         </button>
 
+        <button class="nav-item" id="navBtnNotifications" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>
+          <span>Oznámení</span>
+          <span class="nav-badge muted" id="badgeNotifCount">0</span>
+        </button>
+
         <button class="nav-item" data-view="routing">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
           <span>Administrace</span>
@@ -179,6 +185,9 @@
                 <select id="filterStatus" aria-label="Filtr podle stavu">
                   <option value="all">Všechny stavy</option>
                   <option value="open" selected>Jen otevřené</option>
+                  <option value="overdue">⚠ Neuzavřené po termínu</option>
+                  <option value="needs_attention">Vyžaduje pozornost</option>
+                  <option value="high">Vysoká priorita (otevřené)</option>
                   <option value="Nový">Nový</option>
                   <option value="V řešení">V řešení</option>
                   <option value="Čeká na učitele">Čeká na učitele</option>
@@ -574,6 +583,41 @@
                   </div>
                   <button type="submit" class="btn-primary">Uložit nastavení školy</button>
                 </form>
+
+                <h2 style="margin-top:22px;">Hlídání neuzavřených tiketů (SLA &amp; připomínky)</h2>
+                <p class="section-desc">Systém automaticky hlídá, zda nejsou tikety příliš dlouho neuzavřené, a posílá upozornění i e-mailové připomínky řešitelům.</p>
+                <form class="card form-card" id="slaSettingsForm">
+                  <div class="form-row-3">
+                    <div class="field">
+                      <label for="setSlaHigh">Limit Vysoká (hod.)</label>
+                      <input type="number" id="setSlaHigh" min="1" max="720" value="4" required />
+                    </div>
+                    <div class="field">
+                      <label for="setSlaNormal">Limit Normální (hod.)</label>
+                      <input type="number" id="setSlaNormal" min="1" max="720" value="24" required />
+                    </div>
+                    <div class="field">
+                      <label for="setSlaLow">Limit Nízká (hod.)</label>
+                      <input type="number" id="setSlaLow" min="1" max="720" value="72" required />
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="setSlaInterval">Opakovat připomínku po (hod.)</label>
+                      <input type="number" id="setSlaInterval" min="1" max="720" value="24" required />
+                    </div>
+                    <div class="field" style="justify-content:flex-end;">
+                      <label class="checkbox-label" style="padding:9px 0;">
+                        <input type="checkbox" id="setSlaAutoEnabled" checked />
+                        Automaticky posílat připomínky neuzavřených tiketů
+                      </label>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="submit" class="btn-primary">Uložit SLA &amp; připomínky</button>
+                    <button type="button" class="btn-secondary" id="btnCheckUnclosedNow">Zkontrolovat neuzavřené hned</button>
+                  </div>
+                </form>
               </div>
 
               <div>
@@ -741,6 +785,32 @@
         </div>
       </form>
     </div>
+  </div>
+
+  <!-- VÝSUVNÝ PANEL OZNÁMENÍ (NOTIFICATION CENTER) -->
+  <div class="notif-drawer-backdrop hidden" id="notifDrawerBackdrop">
+    <aside class="notif-drawer" role="dialog" aria-label="Centrum oznámení">
+      <div class="notif-drawer-header">
+        <div>
+          <h3>Centrum oznámení</h3>
+          <p class="notif-drawer-sub" id="notifDrawerSub">Přehled událostí a neuzavřených tiketů</p>
+        </div>
+        <button type="button" class="btn-icon" id="btnCloseNotifDrawer" aria-label="Zavřít">&times;</button>
+      </div>
+
+      <div class="notif-controls-bar">
+        <button type="button" class="btn-secondary btn-sm" id="btnMarkAllNotifRead">Označit vše přečteno</button>
+        <button type="button" class="btn-secondary btn-sm" id="btnEnableBrowserNotif">🔔 Desktop oznámení</button>
+        <label class="checkbox-label" style="font-size:12px;">
+          <input type="checkbox" id="chkNotifSound" checked />
+          Zvuk
+        </label>
+      </div>
+
+      <div class="notif-unclosed-banner hidden" id="notifUnclosedBanner"></div>
+
+      <div class="notif-list" id="notifList"></div>
+    </aside>
   </div>
 
   <!-- TOAST NOTIFIKACE -->
